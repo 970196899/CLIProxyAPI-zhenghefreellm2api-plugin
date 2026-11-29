@@ -23,13 +23,25 @@ func TestRegisterReturnsFullContract(t *testing.T) {
 	if reg.SchemaVersion != pluginabi.SchemaVersion {
 		t.Fatalf("schema_version = %d, want %d", reg.SchemaVersion, pluginabi.SchemaVersion)
 	}
-	if reg.Metadata.Version == "" {
-		t.Fatal("metadata.version must not be empty")
+	if reg.Metadata.Version != "test" {
+		t.Fatalf("metadata.version = %q, want %q", reg.Metadata.Version, "test")
+	}
+	if reg.Metadata.Name != "Zhenghe FreeLLM 2API" {
+		t.Fatalf("metadata.name = %q, want %q", reg.Metadata.Name, "Zhenghe FreeLLM 2API")
+	}
+	if reg.Metadata.Author != "970196899" {
+		t.Fatalf("metadata.author = %q, want %q", reg.Metadata.Author, "970196899")
+	}
+	if reg.Metadata.GitHubRepository != "https://github.com/970196899/CLIProxyAPI-zhenghefreellm2api-plugin" {
+		t.Fatalf("metadata.github_repository = %q", reg.Metadata.GitHubRepository)
 	}
 	capabilities := reg.Capabilities
-	if !capabilities.ModelProvider || !capabilities.AuthProvider || !capabilities.Executor ||
+	if !capabilities.ResponseBeforeTranslator || !capabilities.ModelProvider || !capabilities.AuthProvider || !capabilities.Executor ||
 		!capabilities.QuotaProvider || !capabilities.ManagementAPI {
-		t.Fatalf("all five capabilities must be declared: %+v", capabilities)
+		t.Fatalf("all base capabilities must be declared: %+v", capabilities)
+	}
+	if len(capabilities.ExecutorAuthProviders) != 0 {
+		t.Fatalf("executor_auth_providers must stay empty, got %v", capabilities.ExecutorAuthProviders)
 	}
 	// model.for_auth 只在 executor_model_scope 含 oauth/both 时才被宿主调用；
 	// 声明错会让 realm 隔离静默失效。反过来，声明 both 会让宿主把 static 目录
@@ -42,6 +54,75 @@ func TestRegisterReturnsFullContract(t *testing.T) {
 	// 只声明 chat-completions：多协议由宿主翻译。
 	if len(capabilities.ExecutorInputFormats) != 1 || capabilities.ExecutorInputFormats[0] != app.FormatChatCompletions {
 		t.Fatalf("executor_input_formats = %v, want [%s]", capabilities.ExecutorInputFormats, app.FormatChatCompletions)
+	}
+	if len(capabilities.ExecutorOutputFormats) != 1 || capabilities.ExecutorOutputFormats[0] != app.FormatChatCompletions {
+		t.Fatalf("executor_output_formats = %v, want [%s]", capabilities.ExecutorOutputFormats, app.FormatChatCompletions)
+	}
+	assertNoForbiddenCapabilitiesJSON(t, result)
+}
+
+func assertNoForbiddenCapabilitiesJSON(t *testing.T, registrationRaw []byte) {
+	t.Helper()
+	var top map[string]json.RawMessage
+	if errUnmarshal := json.Unmarshal(registrationRaw, &top); errUnmarshal != nil {
+		t.Fatalf("decode raw registration: %v", errUnmarshal)
+	}
+	var capsObj map[string]any
+	if errUnmarshal := json.Unmarshal(top["capabilities"], &capsObj); errUnmarshal != nil {
+		t.Fatalf("decode raw capabilities: %v", errUnmarshal)
+	}
+	for _, forbidden := range []string{
+		"executor_auth_providers",
+		"scheduler",
+		"scheduler_across_priorities",
+		"scheduler_pick_cancel",
+		"scheduler_continuity",
+	} {
+		if _, exists := capsObj[forbidden]; exists {
+			t.Fatalf("capabilities JSON must omit %q: %s", forbidden, top["capabilities"])
+		}
+	}
+}
+
+// TestRegisterAndReconfigureNegotiatesSchema 验证同一实例在 register/reconfigure 生命周期下按宿主版本降级与封顶。
+func TestRegisterAndReconfigureNegotiatesSchema(t *testing.T) {
+	installFakeHost(t)
+	cfg := setupTestPlugin(t)
+	cfgYAML := buildConfigYAML(cfg)
+
+	steps := []struct {
+		name    string
+		method  string
+		payload any
+		wantVer uint32
+	}{
+		{"register 11", pluginabi.MethodPluginRegister, app.LifecycleRequest{ConfigYAML: cfgYAML, SchemaVersion: 11}, 11},
+		{"reconfigure 10", pluginabi.MethodPluginReconfigure, app.LifecycleRequest{ConfigYAML: cfgYAML, SchemaVersion: 10}, 10},
+		{"reconfigure 6", pluginabi.MethodPluginReconfigure, app.LifecycleRequest{ConfigYAML: cfgYAML, SchemaVersion: 6}, 6},
+		{"reconfigure missing schema_version", pluginabi.MethodPluginReconfigure, map[string]any{"config_yaml": cfgYAML}, 1},
+		{"reconfigure 99 capped at 11", pluginabi.MethodPluginReconfigure, app.LifecycleRequest{ConfigYAML: cfgYAML, SchemaVersion: 99}, 11},
+	}
+
+	for _, step := range steps {
+		t.Run(step.name, func(t *testing.T) {
+			result := callMethod(t, step.method, step.payload)
+			var reg app.RegistrationInfo
+			if errUnmarshal := json.Unmarshal(result, &reg); errUnmarshal != nil {
+				t.Fatalf("decode registration: %v", errUnmarshal)
+			}
+			if reg.SchemaVersion != step.wantVer {
+				t.Fatalf("schema_version = %d, want %d", reg.SchemaVersion, step.wantVer)
+			}
+			if reg.Metadata.Name != "Zhenghe FreeLLM 2API" ||
+				reg.Metadata.Author != "970196899" ||
+				reg.Metadata.GitHubRepository != "https://github.com/970196899/CLIProxyAPI-zhenghefreellm2api-plugin" {
+				t.Fatalf("metadata identity changed unexpectedly: %+v", reg.Metadata)
+			}
+			if !testApp.BackgroundRunning() {
+				t.Fatal("background work must stay running")
+			}
+			assertNoForbiddenCapabilitiesJSON(t, result)
+		})
 	}
 }
 

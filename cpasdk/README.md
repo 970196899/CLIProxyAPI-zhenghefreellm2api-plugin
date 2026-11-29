@@ -5,7 +5,22 @@
 - `pluginabi/types.go` 对齐宿主 `sdk/pluginabi/types.go`；
 - `pluginapi/types.go` 对齐宿主 `sdk/pluginapi/types.go`。
 
-**当前对齐版本：CLIProxyAPI v8.1.0（`SchemaVersion = 10`）。**
+**当前对齐版本：CLIProxyAPI v8.1.8（`SchemaVersion = 11`，ABI 仍为 1）。**
+
+v8.1.8 把契约升到 11，新增的都是 **scheduler 插件侧**的能力：
+
+- `Capabilities.SchedulerPickCancel`：调度插件可订阅 `scheduler.pick.cancel` 推送，
+  请求上下文被取消时宿主主动通知，不必再阻塞等 `scheduler.pick` 返回
+- `scheduler.pick` 请求新增 `host_callback_id`，配合 `host.context.done` /
+  `host.context.wait` 两个宿主回调，让插件观察请求是否已取消或超时
+- 新增类型：`SchedulerPickCancelRequest`、`HostContextDone/WaitRequest|Response`
+
+本插件不实现 `SchedulerPick`，也未声明 `SchedulerPickCancel`，因此这些能力只做契约
+同步、不参与运行；协商逻辑仍是 `min(宿主版本, 11)`，老宿主照旧降级到 10/8/6。
+
+v8.1.4 起 `Capabilities` 多了一个 `ExecutorAuthProviders []string`（宿主把 Home 选中的
+凭证透传给插件 Executor，见宿主 `internal/pluginhost/executor_route.go`）。本插件的凭证
+全部由插件自己管理，因此该字段恒为空、不参与 Home 分发——同步时保留字段、不填值。
 
 同步方式：从宿主对应版本复制这两个文件，保持排版一致；`gofmt` 检查刻意排除本目录。
 宿主升级 ABI 时先更新这里，再调整 `internal/app` 的 RPC 适配层。
