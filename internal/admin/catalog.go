@@ -470,10 +470,11 @@ const (
 	modelProbeWait = 3 * time.Second
 	// modelProbeTimeout 是补探测自身的上游调用上限。
 	modelProbeTimeout = 30 * time.Second
-	// modelProbeStaleTTL 是控制台清单的保鲜期：超过它，下一次打开页面就主动
-	// 重拉一次。活动/试用模型到期后上游会把它们从目录里撤掉，但本地缓存不会
-	// 自己消失——没有这个保鲜期，列表会一直停在插件启动时的那一份。
-	modelProbeStaleTTL = 10 * time.Minute
+	// modelProbeStaleTTL 是控制台清单的保鲜期。取 0 表示每次打开模型页都
+	// 向上游要一份当前目录：活动模型（如 Qoder 的 HungerG、WorkBuddy 的
+	// hy4-preview-f）到期后上游随时可能撤掉或停止放行，缓存一分钟都会让
+	// 列表与实际可用性对不上。失败重试仍受 modelProbeTTL 冷却约束。
+	modelProbeStaleTTL = 0 * time.Second
 )
 
 // EnsureModels 在缓存为空时为某供应商触发一次补探测（不等待完成）。

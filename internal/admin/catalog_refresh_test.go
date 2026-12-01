@@ -50,8 +50,8 @@ func TestProbeModelsForcePrefersRefresher(t *testing.T) {
 	}
 }
 
-// TestEnsureModelsRefreshesStaleCache 验证控制台保鲜期：缓存过期后打开页面
-// 必须重新拉取，而不是把旧清单一直显示下去。
+// TestEnsureModelsAlwaysRefreshes 验证控制台清单实时性：保鲜期为 0，每次
+// 打开模型页都重新向上游要一份目录（失败重试另有冷却）。
 func TestEnsureModelsRefreshesStaleCache(t *testing.T) {
 	vendor := &refreshingVendor{
 		fakeVendor: fakeVendor{Meta: core.Meta{VendorID: "workbuddycn", VendorName: "WB", VendorRegion: "cn"}},
@@ -74,11 +74,14 @@ func TestEnsureModelsRefreshesStaleCache(t *testing.T) {
 		t.Fatal("缓存过期后 EnsureModels 应触发 RefreshModels")
 	}
 
-	// 刚刷新过的缓存不应再次触发上游。
+	// 保鲜期为 0：再次打开页面应再次探测。
 	before := vendor.refreshCalls
 	catalog.EnsureModels(vendor)
-	time.Sleep(50 * time.Millisecond)
-	if vendor.refreshCalls != before {
-		t.Fatalf("保鲜期内不应重复探测：before=%d after=%d", before, vendor.refreshCalls)
+	deadline = time.Now().Add(2 * time.Second)
+	for vendor.refreshCalls == before && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if vendor.refreshCalls == before {
+		t.Fatalf("保鲜期为 0 时应每次重新探测：before=%d after=%d", before, vendor.refreshCalls)
 	}
 }
