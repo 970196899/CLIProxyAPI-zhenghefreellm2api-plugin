@@ -470,6 +470,10 @@ const (
 	modelProbeWait = 3 * time.Second
 	// modelProbeTimeout 是补探测自身的上游调用上限。
 	modelProbeTimeout = 30 * time.Second
+	// modelProbeStaleTTL 是控制台清单的保鲜期：超过它，下一次打开页面就主动
+	// 重拉一次。活动/试用模型到期后上游会把它们从目录里撤掉，但本地缓存不会
+	// 自己消失——没有这个保鲜期，列表会一直停在插件启动时的那一份。
+	modelProbeStaleTTL = 10 * time.Minute
 )
 
 // EnsureModels 在缓存为空时为某供应商触发一次补探测（不等待完成）。
@@ -483,7 +487,9 @@ const (
 // 串行等待把页面拖慢成 N 倍的上游延迟。
 func (c *Catalog) EnsureModels(vendor core.Vendor) {
 	vendorID := vendor.ID()
-	if len(c.Registered(vendorID)) > 0 {
+	// 缓存还在保鲜期内就不打扰上游；过期（包括「从 state.json 恢复、没有
+	// fetchedAt」的条目）则重拉一次，避免活动模型下架后仍留在控制台。
+	if c.cacheFresh(vendorID, modelProbeStaleTTL) {
 		return
 	}
 
@@ -497,7 +503,7 @@ func (c *Catalog) EnsureModels(vendor core.Vendor) {
 	}
 	pending := make(chan struct{})
 	c.probing[vendorID] = pending
-	go c.probeVendor(vendor, pending)
+	go c.probeVendor(vendor, pending, true)
 }
 
 // WaitProbes 等待所有进行中的补探测，最多等 timeout。
@@ -537,10 +543,10 @@ func (c *Catalog) ProbesRunning() int {
 //
 // 冷却只对失败打点：成功后再来一次补探测应当照常进行，否则一次成功会
 // 把接下来 30 秒的补探测全部挡掉。
-func (c *Catalog) probeVendor(vendor core.Vendor, done chan struct{}) {
+func (c *Catalog) probeVendor(vendor core.Vendor, done chan struct{}, force bool) {
 	vendorID := vendor.ID()
 	ctx, cancel := context.WithTimeout(context.Background(), modelProbeTimeout)
-	models, errModels := vendor.StaticModels(ctx)
+	models, errModels := c.probeModels(ctx, vendor, force)
 	cancel()
 
 	wrote := false
@@ -954,6 +960,20 @@ const (
 	modelSweepTTL = 3 * time.Minute
 )
 
+// probeModels 调用供应商的模型探测。
+//
+// force 时优先走 ModelRefresher：供应商自己的目录缓存（WorkBuddy 1 小时、
+// Trae 10 分钟）会把「用户点了读取清单」变成一次缓存回读，上游下架的模型
+// 因此永远不消失。没有实现该接口的供应商本来就没有缓存，StaticModels 等价。
+func (c *Catalog) probeModels(ctx context.Context, vendor core.Vendor, force bool) ([]pluginapi.ModelInfo, error) {
+	if force {
+		if refresher, okRefresher := core.As[core.ModelRefresher](vendor); okRefresher {
+			return refresher.RefreshModels(ctx)
+		}
+	}
+	return vendor.StaticModels(ctx)
+}
+
 // probeVendors 并发探测一批供应商，返回 vendorID → 官方清单。
 //
 // 约定：
@@ -983,7 +1003,7 @@ func (c *Catalog) probeVendors(ctx context.Context, vendors []core.Vendor, force
 			defer func() { <-sem }()
 
 			probeCtx, cancel := context.WithTimeout(ctx, modelSweepVendorTimeout)
-			models, errModels := vendor.StaticModels(probeCtx)
+			models, errModels := c.probeModels(probeCtx, vendor, force)
 			cancel()
 
 			mu.Lock()
@@ -1010,7 +1030,9 @@ func (c *Catalog) probeVendors(ctx context.Context, vendors []core.Vendor, force
 // 诊断日志留在这里而不是两个调用方各写一遍：某家供应商没出现在清单里时，
 // 原因必须能从日志读出来（区域未启用 / 没有可用凭证）。
 func (c *Catalog) sweepVendors(ctx context.Context) []core.Vendor {
-	active := hostbridge.ActiveVendorSet(ctx, "", c.registry)
+	// 管理请求的 context 里带着回调 ID，跟随它能让宿主把凭证列表关联回
+	// 当前请求；后台任务（空 ID）仍然可用。
+	active := hostbridge.ActiveVendorSet(ctx, hostbridge.CallbackID(ctx), c.registry)
 	vendors := make([]core.Vendor, 0, len(active))
 	for _, vendor := range c.registry.Vendors() {
 		if !c.RealmEnabled(vendor.Region()) {

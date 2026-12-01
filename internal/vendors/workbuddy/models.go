@@ -255,6 +255,29 @@ func (c *Client) FetchModels(region Region) ([]ModelInfo, error) {
 	return rt.filterBlockedModels(region, models), nil
 }
 
+// FetchModelsForce 无视缓存窗口强制打一次上游，并用结果整体替换缓存。
+//
+// 与 FetchModels 的差异只有两点：不读 fetchedAt / lastFail，且失败时不回落
+// 旧清单——「读取模型清单」是用户的显式动作，拿旧数据冒充成功会让下架模型
+// 永远看起来还在。
+func (c *Client) FetchModelsForce(region Region) ([]ModelInfo, error) {
+	rt := c.rt
+	models, errFetch := c.fetchModelsFromUpstream(region)
+	if errFetch != nil {
+		rt.modelMu.Lock()
+		cached := rt.modelCache[region]
+		cached.lastFail = time.Now()
+		rt.modelCache[region] = cached
+		rt.modelMu.Unlock()
+		return nil, errFetch
+	}
+
+	rt.modelMu.Lock()
+	rt.modelCache[region] = modelCacheEntry{models: models, fetchedAt: time.Now()}
+	rt.modelMu.Unlock()
+	return rt.filterBlockedModels(region, models), nil
+}
+
 // blockedModelTTL 是「上游明确说没有这个模型」的隔离时长。
 //
 // 11102（service info not found）是上游路由表缺条目，属于全局事实而不是账号

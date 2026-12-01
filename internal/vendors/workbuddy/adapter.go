@@ -586,6 +586,20 @@ func (v *adapter) LoadModelCache(cached []core.CachedModel) {
 	v.rt.loadCachedModelsFromState(filtered)
 }
 
+// RefreshModels 实现 core.ModelRefresher：控制台「读取模型清单」时绕过
+// 本地目录缓存，直接向上游要一份最新目录，并整体替换缓存。
+//
+// 整体替换是关键：活动/试用模型到期后上游会把它们从目录里撤掉，只有用新
+// 清单覆盖旧清单，它们才会从控制台消失；合并式更新会让旧条目无限续命。
+func (v *adapter) RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	models, errModels := v.client(ctx).FetchModelsForce(v.region)
+	if errModels != nil {
+		return nil, errModels
+	}
+	v.rt.publishEffortTables(models)
+	return modelsToPluginAPI(models), nil
+}
+
 // ConsoleModels 返回控制台模型页需要的展示明细（含积分倍率）。
 func (v *adapter) ConsoleModels() []core.ConsoleModel {
 	cached := v.rt.cachedModels()[NormalizeRegion(string(v.region))]
