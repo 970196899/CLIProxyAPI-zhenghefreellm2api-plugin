@@ -208,6 +208,7 @@ func (v *adapter) Execute(ctx context.Context, cred *core.Credential, req *core.
 	if errCooldown := v.checkCreditCooldown(account); errCooldown != nil {
 		return nil, errCooldown
 	}
+	v.rt.noteTrialUse(string(v.region), req.Model)
 	client := v.client(ctx)
 	result, errChat := client.Chat(ChatRequest{
 		Credential: native,
@@ -235,6 +236,7 @@ func (v *adapter) ExecuteStream(ctx context.Context, cred *core.Credential, req 
 	if errCooldown := v.checkCreditCooldown(account); errCooldown != nil {
 		return errCooldown
 	}
+	v.rt.noteTrialUse(string(v.region), req.Model)
 	client := v.client(ctx)
 	reader, errStream := client.ChatStream(ChatRequest{
 		Credential: native,
@@ -741,11 +743,17 @@ type runtime struct {
 	// blockedModels 记录上游明确说「该后端无此模型」（11102）的模型，
 	// 键是 realm|model，值是观察到不可用的时刻；过期后自动放行。
 	blockedModels map[string]time.Time
+	// blockedLoaded 表示隔离表是否已从磁盘预热。
+	blockedLoaded bool
+	// trialModels 是当前目录里的试用模型（realm|model），决定隔离时长。
+	trialModels map[string]struct{}
+	// trial 记录试用模型的首次使用与隔离记录。
+	trial trialStore
 }
 
 func newRuntime(env core.Env) *runtime {
 	cfg := defaultRuntimeConfig()
-	rt := &runtime{env: env, modelCache: map[Region]modelCacheEntry{}}
+	rt := &runtime{env: env, modelCache: map[Region]modelCacheEntry{}, trialModels: map[string]struct{}{}}
 	rt.cfg.Store(&cfg)
 	rt.effort.Store(&effortState{Defaults: map[string]string{}, Supported: map[string][]string{}})
 	salt := ""
