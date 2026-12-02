@@ -2,13 +2,16 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"freetier2api-plugin/cpasdk/pluginabi"
 	"freetier2api-plugin/cpasdk/pluginapi"
 	"freetier2api-plugin/internal/core"
+	"freetier2api-plugin/internal/hostbridge"
 	"freetier2api-plugin/internal/state"
 )
 
@@ -180,5 +183,143 @@ func TestProbeVendorsSkipsFailedVendorWithoutCache(t *testing.T) {
 	}
 	if len(results["healthy"]) != 1 {
 		t.Fatalf("healthy models = %d, want 1", len(results["healthy"]))
+	}
+}
+
+type concurrencyProbeVendor struct {
+	sweepVendor
+	inFlight    *atomic.Int32
+	maxInFlight *atomic.Int32
+	waitCtx     bool
+}
+
+func (v *concurrencyProbeVendor) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	v.calls.Add(1)
+	cur := v.inFlight.Add(1)
+	for {
+		prev := v.maxInFlight.Load()
+		if cur <= prev || v.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer v.inFlight.Add(-1)
+
+	if v.waitCtx {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(v.delay):
+		}
+	} else if v.delay > 0 {
+		time.Sleep(v.delay)
+	}
+	if v.err != nil {
+		return nil, v.err
+	}
+	return append([]pluginapi.ModelInfo(nil), v.models...), nil
+}
+
+// TestProbeVendorsCapsConcurrencyAt4 锁定并发探测硬数值（4 路并发 / 20s 超时 / 3m 短缓存）
+// 与 8 家并发上限守卫，并验证单家取消/超时失败不阻塞其他供应商且可回落缓存。
+func TestProbeVendorsCapsConcurrencyAt4(t *testing.T) {
+	if modelSweepConcurrency != 4 {
+		t.Fatalf("modelSweepConcurrency = %d; want 4", modelSweepConcurrency)
+	}
+	if modelSweepVendorTimeout != 20*time.Second {
+		t.Fatalf("modelSweepVendorTimeout = %v; want 20s", modelSweepVendorTimeout)
+	}
+	if modelSweepTTL != 3*time.Minute {
+		t.Fatalf("modelSweepTTL = %v; want 3m", modelSweepTTL)
+	}
+
+	var inFlight, maxInFlight atomic.Int32
+	vendors := make([]core.Vendor, 0, 8)
+	for i := 0; i < 8; i++ {
+		id := "cap-" + string(rune('a'+i))
+		vendors = append(vendors, &concurrencyProbeVendor{
+			sweepVendor: sweepVendor{
+				Meta:   core.Meta{VendorID: id, VendorName: id, VendorRegion: "cn"},
+				delay:  80 * time.Millisecond,
+				models: modelsOf(id, 1),
+			},
+			inFlight:    &inFlight,
+			maxInFlight: &maxInFlight,
+		})
+	}
+	catalog := newSweepCatalog(t, vendors...)
+
+	results, errs := catalog.probeVendors(context.Background(), vendors, true)
+	if len(errs) != 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+	if len(results) != 8 {
+		t.Fatalf("results = %d; want 8", len(results))
+	}
+	peak := maxInFlight.Load()
+	if peak <= 1 || peak > 4 {
+		t.Fatalf("maxInFlight = %d; want in (1, 4]", peak)
+	}
+
+	// 验证支持 ctx.Done() 的慢/取消供应商记入 errs 并回落缓存，不影响其他供应商。
+	slow := &concurrencyProbeVendor{
+		sweepVendor: sweepVendor{
+			Meta:   core.Meta{VendorID: "slow-v", VendorName: "slow-v", VendorRegion: "cn"},
+			delay:  2 * time.Second,
+			models: modelsOf("s", 1),
+		},
+		inFlight:    &inFlight,
+		maxInFlight: &maxInFlight,
+		waitCtx:     true,
+	}
+	fast := &concurrencyProbeVendor{
+		sweepVendor: sweepVendor{
+			Meta:   core.Meta{VendorID: "fast-v", VendorName: "fast-v", VendorRegion: "cn"},
+			delay:  5 * time.Millisecond,
+			models: modelsOf("f", 1),
+		},
+		inFlight:    &inFlight,
+		maxInFlight: &maxInFlight,
+		waitCtx:     true,
+	}
+	cat2 := newSweepCatalog(t, slow, fast)
+	cat2.CacheStatic("slow-v", modelsOf("cached-s", 1))
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	res2, err2 := cat2.probeVendors(ctx, []core.Vendor{slow, fast}, true)
+	if err2["slow-v"] == nil {
+		t.Fatal("timed-out vendor must be recorded in errs")
+	}
+	if len(res2["slow-v"]) != 1 || res2["slow-v"][0].ID != "cached-s-a" {
+		t.Fatalf("timed-out vendor must fall back to cache, got %+v", res2["slow-v"])
+	}
+	if len(res2["fast-v"]) != 1 {
+		t.Fatalf("healthy vendor must succeed alongside timed-out vendor, got %+v", res2["fast-v"])
+	}
+}
+
+// TestSweepVendorsForwardsCallbackID 锁定 sweepVendors 透传管理请求上下文的 CallbackID。
+func TestSweepVendorsForwardsCallbackID(t *testing.T) {
+	vendor := &sweepVendor{
+		Meta:   core.Meta{VendorID: "cbvendor", VendorName: "cbvendor", VendorRegion: "cn"},
+		models: modelsOf("cb", 1),
+	}
+	catalog := newSweepCatalog(t, vendor)
+
+	var seenCallbackID atomic.Value
+	hostbridge.Configure(func(callbackID, method string, _ any) (json.RawMessage, error) {
+		if method == pluginabi.MethodHostAuthList {
+			seenCallbackID.Store(callbackID)
+			return json.Marshal(map[string]any{"auths": []any{}})
+		}
+		return nil, errors.New("unexpected method: " + method)
+	})
+	t.Cleanup(func() { hostbridge.Configure(nil) })
+
+	ctx := hostbridge.WithCallbackID(context.Background(), "cb-sweep-42")
+	if _, err := catalog.RefreshFromUpstream(ctx); err != nil {
+		t.Fatalf("RefreshFromUpstream error = %v", err)
+	}
+	if got, _ := seenCallbackID.Load().(string); got != "cb-sweep-42" {
+		t.Fatalf("host.auth.list callbackID = %q; want cb-sweep-42", got)
 	}
 }

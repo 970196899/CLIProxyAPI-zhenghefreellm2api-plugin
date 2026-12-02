@@ -602,6 +602,21 @@ func (v *adapter) RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, err
 	return modelsToPluginAPI(models), nil
 }
 
+// ProbeModelsWithExpired 实现 core.ModelProberWithExpired：把当次探测得到的有效清单、
+// 已确认过期试用模型 ID 与可能的部分失败错误原子绑定返回，不在 runtime 维护共享可变过期表。
+func (v *adapter) ProbeModelsWithExpired(ctx context.Context, force bool) (core.ModelProbeOutcome, error) {
+	models, expired, errModels := v.client(ctx).fetchModelsWithExpired(v.region, force)
+	var apiModels []pluginapi.ModelInfo
+	if len(models) > 0 {
+		v.rt.publishEffortTables(models)
+		apiModels = modelsToPluginAPI(models)
+	}
+	return core.ModelProbeOutcome{
+		Models:  apiModels,
+		Expired: expired,
+	}, errModels
+}
+
 // ConsoleModels 返回控制台模型页需要的展示明细（含积分倍率）。
 func (v *adapter) ConsoleModels() []core.ConsoleModel {
 	cached := v.rt.cachedModels()[NormalizeRegion(string(v.region))]
@@ -744,6 +759,8 @@ type runtime struct {
 
 	modelMu    sync.Mutex
 	modelCache map[Region]modelCacheEntry
+	// modelProbeSeq 为每个域分配单调递增的探测代次，防止并发探测中早发起晚返回的旧结果覆盖新缓存。
+	modelProbeSeq map[Region]uint64
 	// blockedModels 记录上游明确说「该后端无此模型」（11102）的模型，
 	// 键是 realm|model，值是观察到不可用的时刻；过期后自动放行。
 	blockedModels map[string]time.Time
@@ -757,7 +774,12 @@ type runtime struct {
 
 func newRuntime(env core.Env) *runtime {
 	cfg := defaultRuntimeConfig()
-	rt := &runtime{env: env, modelCache: map[Region]modelCacheEntry{}, trialModels: map[string]struct{}{}}
+	rt := &runtime{
+		env:           env,
+		modelCache:    map[Region]modelCacheEntry{},
+		modelProbeSeq: map[Region]uint64{},
+		trialModels:   map[string]struct{}{},
+	}
 	rt.cfg.Store(&cfg)
 	rt.effort.Store(&effortState{Defaults: map[string]string{}, Supported: map[string][]string{}})
 	salt := ""

@@ -1,8 +1,18 @@
 package trae
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"freetier2api-plugin/cpasdk/pluginabi"
+	"freetier2api-plugin/internal/core"
+	"freetier2api-plugin/internal/hostbridge"
 )
 
 // TestConsumptionRateParsesVariants 锁定计费倍率的解析。
@@ -129,5 +139,103 @@ func TestSelectWireModelPrefersMaxOverDev(t *testing.T) {
 	}
 	if model.MaxTokens != 64000 {
 		t.Fatalf("MaxTokens = %d, want 64000", model.MaxTokens)
+	}
+}
+
+type fakeTraeHost struct {
+	authRaw []byte
+}
+
+func (h *fakeTraeHost) ListAuths(context.Context) ([]core.HostAuth, error) {
+	return []core.HostAuth{{AuthIndex: "1", Name: "traecn-test.json", Status: "active"}}, nil
+}
+
+func (h *fakeTraeHost) AuthJSON(_ context.Context, authIndex string) ([]byte, bool) {
+	if authIndex == "1" {
+		return h.authRaw, true
+	}
+	return nil, false
+}
+
+func (h *fakeTraeHost) Settings() core.Settings { return core.Settings{} }
+
+// TestAdapterRefreshModelsBypassesCatalogCache 锁定 Trae 强制刷新绕过 10 分钟目录缓存直连上游，
+// 而刷新后再调 StaticModels 仍命中新缓存。
+func TestAdapterRefreshModelsBypassesCatalogCache(t *testing.T) {
+	var _ core.ModelRefresher = (*adapter)(nil)
+
+	rawCred := []byte(`{"vendor":"traecn","region":"cn","access_token":"tok-trae","uid":"uid-trae-1"}`)
+	reg := core.NewRegistry()
+	env := core.Env{Host: &fakeTraeHost{authRaw: rawCred}, Registry: reg}
+	var inst *adapter
+	for _, v := range Instances(env) {
+		if v.ID() == "traecn" {
+			inst = v.(*adapter)
+		}
+		if errReg := reg.Register(v); errReg != nil {
+			t.Fatalf("register %s: %v", v.ID(), errReg)
+		}
+	}
+	if inst == nil {
+		t.Fatal("traecn instance not found")
+	}
+
+	cfg := inst.profile()
+	cacheKey := strings.Join([]string{cfg.VendorID, "uid-trae-1", cfg.Function, cfg.IDEVersionCode}, "|")
+	inst.catalog.mu.Lock()
+	inst.catalog.entries = map[string]catalogEntry{
+		cacheKey: {
+			models:    map[string]ResolvedModel{"stale-trial": {ConfigName: "stale-trial", WireName: "stale-trial__dev"}},
+			metadata:  map[string]Model{"stale-trial": {ID: "stale-trial", Name: "Stale Trial"}},
+			fetchedAt: time.Now(),
+		},
+	}
+	inst.catalog.mu.Unlock()
+
+	var upstreamHits atomic.Int32
+	hostbridge.Configure(func(_, method string, payload any) (json.RawMessage, error) {
+		if method != pluginabi.MethodHostHTTPDo {
+			return nil, fmt.Errorf("unexpected method %s", method)
+		}
+		upstreamHits.Add(1)
+		body := `{"config_info_list":[{"config_name":"fresh-model","config_switch":true,"usage":"chat_completion","display_config":{"display_name":"Fresh Model"},"model_detail_list":[{"model_name":"fresh-model__dev","max_tokens":16384}]}]}`
+		return json.Marshal(map[string]any{
+			"StatusCode": http.StatusOK,
+			"Headers":    map[string][]string{"Content-Type": {"application/json"}},
+			"Body":       []byte(body),
+		})
+	})
+	t.Cleanup(func() { hostbridge.Configure(nil) })
+
+	refreshed, errRefresh := inst.RefreshModels(context.Background())
+	if errRefresh != nil {
+		t.Fatalf("RefreshModels error = %v", errRefresh)
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("RefreshModels upstream hits = %d; want 1", upstreamHits.Load())
+	}
+	var hasFresh, hasStale bool
+	for _, m := range refreshed {
+		if m.ID == "fresh-model" {
+			hasFresh = true
+		}
+		if m.ID == "stale-trial" {
+			hasStale = true
+		}
+	}
+	if !hasFresh || hasStale {
+		t.Fatalf("RefreshModels = %+v; want fresh-model without stale-trial", refreshed)
+	}
+
+	// 再次调 StaticModels 应复用刚刷新出的缓存，不重复打上游。
+	cached, errStatic := inst.StaticModels(context.Background())
+	if errStatic != nil {
+		t.Fatalf("StaticModels error = %v", errStatic)
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("StaticModels after refresh should use cache; hits = %d, want 1", upstreamHits.Load())
+	}
+	if len(cached) != 1 || cached[0].ID != "fresh-model" {
+		t.Fatalf("StaticModels = %+v; want fresh-model", cached)
 	}
 }

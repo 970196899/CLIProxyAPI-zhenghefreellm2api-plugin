@@ -13,11 +13,14 @@ package workbuddy
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"freetier2api-plugin/internal/logger"
 )
 
 const trialStateFile = "trial_use.json"
@@ -29,6 +32,9 @@ type trialState struct {
 	// 试用模型在活动结束后上游仍会继续下发横幅，只有调用时才报错；
 	// 落盘后重启不会把已经确认下线的模型重新放出来。
 	Blocked map[string]string `json:"blocked"`
+	// Trials 记录已知属于试用/活动类的模型键，重启后即使上游探测未完成或失败，
+	// 也能准确对这些模型继续套用 30 天隔离期而非误降为 24 小时。
+	Trials map[string]bool `json:"trials,omitempty"`
 }
 
 // sharedTrial 让同一状态目录下的所有 runtime 共用一份记录。
@@ -58,6 +64,9 @@ type trialStore struct {
 	mu     sync.Mutex
 	state  trialState
 	loaded bool
+	// dirty 标记内存状态有尚未落盘的变更（例如目录曾临时不可写）；
+	// 后续命中已存在键时仍会重试写盘，成功后清零。
+	dirty bool
 }
 
 func trialKey(realm, model string) string {
@@ -76,6 +85,9 @@ func (s *trialStore) loadLocked(path string) {
 	if s.state.Blocked == nil {
 		s.state.Blocked = map[string]string{}
 	}
+	if s.state.Trials == nil {
+		s.state.Trials = map[string]bool{}
+	}
 	if path == "" {
 		return
 	}
@@ -93,18 +105,53 @@ func (s *trialStore) loadLocked(path string) {
 	if parsed.Blocked != nil {
 		s.state.Blocked = parsed.Blocked
 	}
+	if parsed.Trials != nil {
+		s.state.Trials = parsed.Trials
+	}
 }
 
-// note 记录一次使用；已存在则保持最早的时刻。
-func (s *trialStore) note(path, key string) {
+// note 记录一次使用；已存在则保持最早的时刻，若此前写盘失败留有脏状态则补写落盘。
+func (s *trialStore) note(path, key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.loadLocked(path)
 	if _, exists := s.state.FirstUse[key]; exists {
-		return
+		if !s.dirty {
+			return nil
+		}
+		return s.saveLocked(path)
 	}
 	s.state.FirstUse[key] = time.Now().UTC().Format(time.RFC3339)
-	s.saveLocked(path)
+	return s.saveLocked(path)
+}
+
+// noteTrial 记录某个模型属于试用/活动模型并落盘（支持脏状态重试）。
+func (s *trialStore) noteTrial(path, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadLocked(path)
+	if s.state.Trials[key] {
+		if !s.dirty {
+			return nil
+		}
+		return s.saveLocked(path)
+	}
+	s.state.Trials[key] = true
+	return s.saveLocked(path)
+}
+
+// snapshotTrials 返回已持久化的全部试用模型分类键。
+func (s *trialStore) snapshotTrials(path string) map[string]struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadLocked(path)
+	out := make(map[string]struct{}, len(s.state.Trials))
+	for key, isTrial := range s.state.Trials {
+		if isTrial {
+			out[key] = struct{}{}
+		}
+	}
+	return out
 }
 
 // firstUse 返回首次使用时刻；没有记录时 ok=false。
@@ -124,12 +171,12 @@ func (s *trialStore) firstUse(path, key string) (time.Time, bool) {
 }
 
 // noteBlocked 记录一次 11102 并落盘。
-func (s *trialStore) noteBlocked(path, key string, at time.Time) {
+func (s *trialStore) noteBlocked(path, key string, at time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.loadLocked(path)
 	s.state.Blocked[key] = at.UTC().Format(time.RFC3339)
-	s.saveLocked(path)
+	return s.saveLocked(path)
 }
 
 // blockedAt 返回隔离时刻；没有记录时 ok=false。
@@ -162,23 +209,33 @@ func (s *trialStore) snapshotBlocked(path string) map[string]time.Time {
 	return out
 }
 
-// saveLocked 原子写盘：先写临时文件再 rename，避免半截 JSON。
-func (s *trialStore) saveLocked(path string) {
+// saveLocked 原子写盘：先写临时文件再 rename，避免半截 JSON；写盘或替换失败时清理 .tmp 并标记 dirty。
+func (s *trialStore) saveLocked(path string) error {
 	if path == "" {
-		return
+		return nil
 	}
 	if errMkdir := os.MkdirAll(filepath.Dir(path), 0o700); errMkdir != nil {
-		return
+		s.dirty = true
+		return fmt.Errorf("create trial state dir: %w", errMkdir)
 	}
 	raw, errJSON := json.Marshal(s.state)
 	if errJSON != nil {
-		return
+		s.dirty = true
+		return fmt.Errorf("marshal trial state: %w", errJSON)
 	}
 	tmp := path + ".tmp"
 	if errWrite := os.WriteFile(tmp, raw, 0o600); errWrite != nil {
-		return
+		s.dirty = true
+		_ = os.Remove(tmp)
+		return fmt.Errorf("write trial temp file: %w", errWrite)
 	}
-	_ = os.Rename(tmp, path)
+	if errRename := os.Rename(tmp, path); errRename != nil {
+		s.dirty = true
+		_ = os.Remove(tmp)
+		return fmt.Errorf("replace trial state file: %w", errRename)
+	}
+	s.dirty = false
+	return nil
 }
 
 // trialStatePath 返回记录文件路径（状态目录未配置时为空，表示不落盘）。
@@ -196,7 +253,10 @@ func (r *runtime) noteTrialUse(realm, model string) {
 	if model == "" {
 		return
 	}
-	r.trialFor().note(r.trialStatePath(), trialKey(realm, model))
+	key := trialKey(realm, model)
+	if errSave := r.trialFor().note(r.trialStatePath(), key); errSave != nil {
+		logger.Error("workbuddy：落盘首次试用状态失败（%s）：%v", key, errSave)
+	}
 }
 
 // trialExpired 判断试用模型是否已过 trialDays（从首次使用起算）。
@@ -213,24 +273,29 @@ func (r *runtime) trialExpired(realm, model string, days int) bool {
 	return time.Now().After(firstUse.AddDate(0, 0, days))
 }
 
-// registerTrialModel 记录目录里出现过的试用模型。
+// registerTrialModel 记录目录里出现过的试用模型并持久化分类。
 //
-// 只用于决定 11102 的隔离时长：试用模型一旦被上游判死，按活动周期隔离，
-// 而不是 24 小时后重新出现在清单里。
+// 只用于决定 11102 的隔离时长：试用模型一旦被上游判死，按活动周期（30 天）隔离，
+// 而不是 24 小时后重新出现在清单里；落盘分类确保重启后即使尚未探测成功也仍套用 30 天。
 func (r *runtime) registerTrialModel(region Region, model string) {
 	model = strings.TrimSpace(model)
 	if model == "" {
 		return
 	}
+	key := blockedKey(region, model)
 	r.modelMu.Lock()
 	if r.trialModels == nil {
 		r.trialModels = map[string]struct{}{}
 	}
-	r.trialModels[blockedKey(region, model)] = struct{}{}
+	r.trialModels[key] = struct{}{}
 	r.modelMu.Unlock()
+
+	if errSave := r.trialFor().noteTrial(r.trialStatePath(), key); errSave != nil {
+		logger.Error("workbuddy：落盘试用模型分类失败（%s）：%v", key, errSave)
+	}
 }
 
-// hydrateBlockedLocked 首次过滤前把磁盘上的隔离表并入内存（调用方持 modelMu）。
+// hydrateBlockedLocked 首次过滤前把磁盘上的隔离表与试用模型分类一并并入内存（调用方持 modelMu）。
 func (r *runtime) hydrateBlockedLocked() {
 	if r.blockedLoaded {
 		return
@@ -239,7 +304,15 @@ func (r *runtime) hydrateBlockedLocked() {
 	if r.blockedModels == nil {
 		r.blockedModels = map[string]time.Time{}
 	}
-	for key, at := range r.trialFor().snapshotBlocked(r.trialStatePath()) {
+	if r.trialModels == nil {
+		r.trialModels = map[string]struct{}{}
+	}
+	path := r.trialStatePath()
+	store := r.trialFor()
+	for key := range store.snapshotTrials(path) {
+		r.trialModels[key] = struct{}{}
+	}
+	for key, at := range store.snapshotBlocked(path) {
 		if prev, exists := r.blockedModels[key]; !exists || at.After(prev) {
 			r.blockedModels[key] = at
 		}

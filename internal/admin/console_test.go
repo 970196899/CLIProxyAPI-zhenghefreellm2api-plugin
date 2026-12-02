@@ -1009,3 +1009,193 @@ func TestConsoleMobileFeedbackVisible(t *testing.T) {
 		}
 	}
 }
+
+// TestConsoleModelSelectionSurvivesFilterSortAndRefresh 锁定控制台模型页的勾选记忆、
+// 计数口径与动态路径守卫：
+//   - 筛选、排序、刷新、切换列时不丢勾选，隐藏行保留勾选；
+//   - modelCount 唯一写入点在 renderModels，有筛选显示「可见 / 总数」，无筛选仅显示总数；
+//   - 下线模型自动清出勾选集合，批量操作成功后清空已执行勾选；
+//   - 保留本地动态 hostPath(BASE + "/config")，绝不引入硬编码旧插件路径。
+func TestConsoleModelSelectionSurvivesFilterSortAndRefresh(t *testing.T) {
+	page := Page("/plugins/zhenghefreellm")
+
+	for _, marker := range []string{
+		"var selectedModels = {};",
+		"function setAllModelsSelected(selected)",
+		"selectedModels[key]",
+		`var configPath = hostPath(BASE + "/config");`,
+	} {
+		if !strings.Contains(page, marker) {
+			t.Fatalf("console page missing expected model-selection/config marker: %s", marker)
+		}
+	}
+	if strings.Contains(page, "/plugins/freetier/config") {
+		t.Fatal("console page must not hardcode /plugins/freetier/config")
+	}
+	if got := strings.Count(page, `setText("modelCount"`); got != 1 {
+		t.Fatalf(`setText("modelCount") occurrences = %d; want 1 (renderModels must be the sole writer)`, got)
+	}
+
+	nodePath, errLook := exec.LookPath("node")
+	if errLook != nil {
+		t.Skip("node not available in PATH; skipping JS behavioral check")
+	}
+
+	startMarker := "  var MODEL_COLUMNS ="
+	endMarker := "  // syncModelConfig 请求宿主重载插件配置"
+	startIdx := strings.Index(page, startMarker)
+	endIdx := strings.Index(page, endMarker)
+	if startIdx < 0 || endIdx <= startIdx {
+		t.Fatalf("failed to locate model selection script block in console page (start=%d end=%d)", startIdx, endIdx)
+	}
+	snippet := page[startIdx:endIdx]
+
+	harness := `
+const assert = require("assert");
+const store = {};
+const localStorage = {
+  getItem: k => (k in store ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); }
+};
+const texts = {};
+let filterInput = { value: "" };
+let modelHost = {
+  children: [],
+  set textContent(v) { this.children = []; },
+  appendChild(node) { this.children.push(node); }
+};
+function collectCheckboxes(node, out) {
+  if (!node) return;
+  if (node.tagName === "input" && node.type === "checkbox" && node.attrs && node.attrs["data-model-id"]) {
+    out.push(node);
+  }
+  (node.children || []).forEach(c => collectCheckboxes(c, out));
+}
+function makeNode(tag) {
+  return {
+    tagName: tag,
+    attrs: {},
+    listeners: {},
+    children: [],
+    className: "",
+    type: "",
+    checked: false,
+    textContent: "",
+    title: "",
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k]; },
+    addEventListener(ev, fn) { this.listeners[ev] = fn; },
+    appendChild(child) { this.children.push(child); return child; }
+  };
+}
+const document = {
+  getElementById(id) {
+    if (id === "models") return modelHost;
+    if (id === "modelFilter") return filterInput;
+    return null;
+  },
+  createElement(tag) { return makeNode(tag); },
+  querySelectorAll(sel) {
+    if (sel === "#models input[type=checkbox][data-model-id]") {
+      const out = [];
+      collectCheckboxes(modelHost, out);
+      return out;
+    }
+    return [];
+  }
+};
+function el(tag, text, cls) {
+  const n = makeNode(tag);
+  if (text !== undefined && text !== null) n.textContent = String(text);
+  if (cls) n.className = cls;
+  return n;
+}
+var language = "zh";
+function pill(text, cls) { return el("span", text, cls); }
+function cellWith(node) { var td = el("td"); td.appendChild(node); return td; }
+function vendorChipClass() { return "v0"; }
+function editableCell(opts) { return el("td", opts && opts.fallback ? opts.fallback() : ""); }
+function syncScrollHints() {}
+function t(s) { return s; }
+function setText(id, text) { texts[id] = text; }
+function vendorLabel(id) { return id || ""; }
+function formatTokens(n) { return String(n || ""); }
+let bannerCalls = [];
+function banner(kind, msg) { bannerCalls.push({ kind, msg }); }
+let syncCalls = 0;
+function syncModelConfig() { syncCalls++; }
+let loadCalls = 0;
+function loadModels() { loadCalls++; }
+let apiCalls = [];
+function api(method, path, body) {
+  apiCalls.push({ method, path, body });
+  return Promise.resolve({ changed: (body && body.models ? body.models.length : 0) });
+}
+var allModels = [];
+var vendorNameByID = {};
+
+` + snippet + `
+
+(async function () {
+  allModels = [
+    { scope_id: "wb:a", id: "a", name: "Alpha", vendor_id: "workbuddycn", realm: "cn", credits: "0.05X" },
+    { scope_id: "wb:b", id: "b", name: "Beta", vendor_id: "workbuddycn", realm: "cn", credits: "0.10X" },
+    { scope_id: "wb:c", id: "c", name: "Gamma", vendor_id: "workbuddycn", realm: "cn", credits: "0.20X" }
+  ];
+  renderModels();
+  assert.strictEqual(texts.modelCount, "（3）", "unfiltered modelCount should not contain slash");
+
+  // 勾选 a 和 b
+  let boxes = document.querySelectorAll("#models input[type=checkbox][data-model-id]");
+  assert.strictEqual(boxes.length, 3);
+  boxes[0].checked = true; boxes[0].listeners.change();
+  boxes[1].checked = true; boxes[1].listeners.change();
+  assert.deepStrictEqual(selectedModelIDs().sort(), ["wb:a", "wb:b"]);
+
+  // 输入筛选词只显示 Alpha（隐藏 b 和 c），勾选 b 必须保留
+  filterInput.value = "alpha";
+  renderModels();
+  assert.strictEqual(texts.modelCount, "（1 / 3）", "filtered modelCount should show visible / total");
+  assert.deepStrictEqual(selectedModelIDs().sort(), ["wb:a", "wb:b"]);
+
+  // 切换筛选到 Gamma 后全选可见行：新增 c，同时不得丢弃隐藏的 a 和 b
+  filterInput.value = "gamma";
+  renderModels();
+  setAllModelsSelected(true);
+  assert.deepStrictEqual(selectedModelIDs().sort(), ["wb:a", "wb:b", "wb:c"]);
+
+  // 清空筛选后计数回归无斜杠，并按倍率排序，勾选集合不变
+  filterInput.value = "";
+  creditsSortOrder = "desc";
+  renderModels();
+  assert.strictEqual(texts.modelCount, "（3）");
+  assert.deepStrictEqual(selectedModelIDs().sort(), ["wb:a", "wb:b", "wb:c"]);
+
+  // 下线 b 后重渲染：b 必须自动从 selectedModels 清理
+  allModels = allModels.filter(m => m.scope_id !== "wb:b");
+  renderModels();
+  assert.deepStrictEqual(selectedModelIDs().sort(), ["wb:a", "wb:c"]);
+
+  // 批量停用成功后清空已执行勾选
+  toggleModels(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepStrictEqual(selectedModelIDs(), []);
+  assert.strictEqual(apiCalls.length, 1);
+  assert.deepStrictEqual(apiCalls[0].body.models.sort(), ["wb:a", "wb:c"]);
+  assert.strictEqual(syncCalls, 1);
+  assert.strictEqual(loadCalls, 1);
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	tmpFile := filepath.Join(t.TempDir(), "model_selection_test.js")
+	if errWrite := os.WriteFile(tmpFile, []byte(harness), 0o600); errWrite != nil {
+		t.Fatalf("write harness: %v", errWrite)
+	}
+	cmd := exec.Command(nodePath, tmpFile)
+	if out, errRun := cmd.CombinedOutput(); errRun != nil {
+		t.Fatalf("node model selection behavioral test failed: %v\n%s", errRun, string(out))
+	}
+}
