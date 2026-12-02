@@ -1,9 +1,17 @@
 package qoder
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
 	"testing"
+	"time"
 
+	"freetier2api-plugin/cpasdk/pluginabi"
 	"freetier2api-plugin/internal/core"
+	"freetier2api-plugin/internal/hostbridge"
 )
 
 func TestCanonicalModelID(t *testing.T) {
@@ -297,5 +305,125 @@ func TestParseModelsSkipsEmptyAndBlankKey(t *testing.T) {
 	models := parseModels(resp)
 	if len(models) != 0 {
 		t.Fatalf("空/空 key 模型必须跳过; got %d", len(models))
+	}
+}
+
+type fakeQoderHost struct {
+	authRaw []byte
+}
+
+func (h *fakeQoderHost) ListAuths(context.Context) ([]core.HostAuth, error) {
+	return []core.HostAuth{{AuthIndex: "1", Name: "qoderglobal-test.json", Status: "active"}}, nil
+}
+
+func (h *fakeQoderHost) AuthJSON(_ context.Context, authIndex string) ([]byte, bool) {
+	if authIndex == "1" {
+		return h.authRaw, true
+	}
+	return nil, false
+}
+
+func (h *fakeQoderHost) Settings() core.Settings { return core.Settings{} }
+
+// TestQoderModelsExcludeRemovedSupplementalHungerG 锁定移除目录外过期活动模型（HungerG）注入
+// 以及 Qoder 实现 core.ModelRefresher 接口。
+func TestQoderModelsExcludeRemovedSupplementalHungerG(t *testing.T) {
+	var _ core.ModelRefresher = (*adapter)(nil)
+
+	rawCred := []byte(`{"vendor":"qoderglobal","region":"global","token":"qoder-test-token","user_id":"u-qoder-1"}`)
+	reg := core.NewRegistry()
+	env := core.Env{Host: &fakeQoderHost{authRaw: rawCred}, Registry: reg}
+	inst := newInstance(env, RegionGlobal).(*adapter)
+	if errReg := reg.Register(inst); errReg != nil {
+		t.Fatalf("register qoder global: %v", errReg)
+	}
+
+	cred, okParse := reg.ParseCredential(rawCred, "qoderglobal-test.json", nil)
+	if !okParse {
+		t.Fatal("parse qoder credential failed")
+	}
+	native := cred.Native.(*Credential)
+
+	sess := &SessionContext{
+		Identity:     AuthIdentity{Uid: "u-qoder-1"},
+		CosyKey:      "test-cosy-key",
+		MachineType:  "windows",
+		MachineId:    "mid-test",
+		MachineToken: "mtok-test",
+		Info:         "test-info",
+	}
+	b := &Bridge{sess: sess, client: NewBearerClient(sess), region: RegionGlobal, models: &inst.models}
+	inst.bridges.Store(inst.bridgeCacheKey(native), bridgeEntry{bridge: b, createdAt: time.Now()})
+
+	hostbridge.Configure(func(_, method string, payload any) (json.RawMessage, error) {
+		if method != pluginabi.MethodHostHTTPDo {
+			return nil, fmt.Errorf("unexpected method %s", method)
+		}
+		raw, errMarshal := json.Marshal(payload)
+		if errMarshal != nil {
+			return nil, errMarshal
+		}
+		var req struct {
+			URL string `json:"url"`
+		}
+		if errDec := json.Unmarshal(raw, &req); errDec != nil {
+			return nil, errDec
+		}
+		if !strings.Contains(req.URL, "/algo/api/v2/model/list") {
+			return nil, fmt.Errorf("unexpected upstream url: %s", req.URL)
+		}
+		return json.Marshal(map[string]any{
+			"StatusCode": http.StatusOK,
+			"Headers":    map[string][]string{"Content-Type": {"application/json"}},
+			"Body":       []byte(`{"assistant":[{"key":"dmodel","display_name":"DeepSeek-V4-Pro","enable":true}]}`),
+		})
+	})
+	t.Cleanup(func() { hostbridge.Configure(nil) })
+
+	for _, call := range []struct {
+		name string
+		fn   func() ([]string, error)
+	}{
+		{"StaticModels", func() ([]string, error) {
+			list, err := inst.StaticModels(context.Background())
+			ids := make([]string, 0, len(list))
+			for _, m := range list {
+				ids = append(ids, m.ID)
+			}
+			return ids, err
+		}},
+		{"RefreshModels", func() ([]string, error) {
+			list, err := inst.RefreshModels(context.Background())
+			ids := make([]string, 0, len(list))
+			for _, m := range list {
+				ids = append(ids, m.ID)
+			}
+			return ids, err
+		}},
+		{"ModelsForAuth", func() ([]string, error) {
+			list, err := inst.ModelsForAuth(context.Background(), cred)
+			ids := make([]string, 0, len(list))
+			for _, m := range list {
+				ids = append(ids, m.ID)
+			}
+			return ids, err
+		}},
+	} {
+		ids, errCall := call.fn()
+		if errCall != nil {
+			t.Fatalf("%s error = %v", call.name, errCall)
+		}
+		var hasDeepSeek bool
+		for _, id := range ids {
+			if strings.EqualFold(id, "hungerg") {
+				t.Fatalf("%s must not inject removed supplemental model hungerg: %v", call.name, ids)
+			}
+			if id == "deepseek-v4-pro" {
+				hasDeepSeek = true
+			}
+		}
+		if !hasDeepSeek {
+			t.Fatalf("%s missing upstream model deepseek-v4-pro: %v", call.name, ids)
+		}
 	}
 }

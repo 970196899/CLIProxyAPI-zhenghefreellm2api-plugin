@@ -351,6 +351,7 @@ var vendorRequiredFiles = []string{
 var vendorOptionalFiles = []string{
 	"tasks.go",
 	"clientid.go",
+	"trials.go",
 }
 
 var vendorDirNamePattern = regexp.MustCompile(`^[a-z][a-z0-9]*$`)
@@ -419,6 +420,17 @@ func TestVendorDirectoryLayout(t *testing.T) {
 			}
 			assertVendorPackageNames(t, dir, vendor)
 		})
+	}
+}
+
+// TestVendorOptionalFilesWhitelist 锁定可选文件角色白名单既允许已批准的 trials.go，
+// 又不放宽任意未登记文件名。
+func TestVendorOptionalFilesWhitelist(t *testing.T) {
+	if !slices.Contains(vendorOptionalFiles, "trials.go") {
+		t.Fatalf("vendorOptionalFiles = %v; want trials.go included", vendorOptionalFiles)
+	}
+	if slices.Contains(vendorOptionalFiles, "extra.go") || slices.Contains(vendorRequiredFiles, "extra.go") {
+		t.Fatal("vendor file whitelist must not allow unregistered filenames like extra.go")
 	}
 }
 

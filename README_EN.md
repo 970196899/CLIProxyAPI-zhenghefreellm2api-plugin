@@ -186,6 +186,7 @@ package main / cgo        C ABI entry (main.go / cgo.go)
        │    ├─ errors.go            [required] upstream error classification and retryability
        │    ├─ login.go             [required] AuthMode + login flows + refresh (exactly one)
        │    ├─ tasks.go             [optional] quota/check-in/plans/tasks/daily rewards/account profile
+       │    ├─ trials.go            [optional] trial/activity model first-use timing & 11102 isolation persistence
        │    ├─ *_test.go            [as needed] beside the source; live tests use *_live_test.go
        │    └─ assets/              [as needed] go:embed resources
        └─ internal/core            vendor-neutral contracts

@@ -44,6 +44,9 @@ type Catalog struct {
 	aliases  map[string]string
 	// cached 是各供应商最近一次拿到的**官方 ID** 清单（控制台回读用）。
 	cached map[string]cachedVendor
+	// probeSeq 记录每个供应商的单调递增探测代次：EnsureModels 与 RefreshFromUpstream /
+	// StaticModels 并发探测时，较早发起但较晚返回的旧结果不能覆盖更新代次的缓存。
+	probeSeq map[string]uint64
 
 	// probing 记录正在进行中的按供应商探测（singleflight）。
 	// probeMu 保护它；probeAt 是上次探测时间，用于 TTL 内不重复打上游。
@@ -63,6 +66,12 @@ type cachedVendor struct {
 	// 宿主契约 pluginapi.ModelInfo 没有这个字段，只能由供应商的
 	// ConsoleModels 能力单独提供。
 	credits map[string]string
+	// fetchedAt 是这份清单的成功探测时刻。整轮注册/静态列表据此判断能否
+	// 复用缓存：宿主启动时会连着调用 static 与 register，没有这层复用就是
+	// 把同一批上游请求原样打两遍。
+	fetchedAt time.Time
+	// probeGen 是写入该条目的最高探测代次（0 表示非带代次探测写入）。
+	probeGen uint64
 }
 
 // New 创建 Catalog。
@@ -73,9 +82,21 @@ func NewCatalog(store *state.Store, registry *core.Registry) *Catalog {
 		disabled: map[string]bool{},
 		aliases:  map[string]string{},
 		cached:   map[string]cachedVendor{},
+		probeSeq: map[string]uint64{},
 		probing:  map[string]chan struct{}{},
 		probeAt:  map[string]time.Time{},
 	}
+}
+
+// nextProbeGen 为指定供应商分配下一个单调递增的探测代次。
+func (c *Catalog) nextProbeGen(vendorID string) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.probeSeq == nil {
+		c.probeSeq = map[string]uint64{}
+	}
+	c.probeSeq[vendorID]++
+	return c.probeSeq[vendorID]
 }
 
 // Configure 更新全局设置并重算禁用集合（配置声明 ∪ 状态记录）。
@@ -349,21 +370,141 @@ func (c *Catalog) CacheProbedModels(vendorID string, models []pluginapi.ModelInf
 // 倍率与清单在这里一起写：两者都是同一次探测的产物，共用一个条目就不会
 // 出现「清单是新的、倍率还是上一批」的错配。
 func (c *Catalog) cacheProbed(vendorID string, models []pluginapi.ModelInfo) bool {
-	if len(models) == 0 {
-		logger.Info("模型：%s 探测返回 0 个模型，保留已缓存的 %d 个",
-			vendorID, len(c.Registered(vendorID)))
-		return false
+	wrote, _ := c.cacheProbedOutcome(vendorID, core.ModelProbeOutcome{Models: models})
+	return wrote
+}
+
+// cacheProbedOutcome 将单次探测原子返回的 ModelProbeOutcome 写入内存缓存。
+//
+// 当 Models 非空时正常更新缓存与倍率；当 Models 为空但 Expired 非空时，仅从
+// c.cached[vendorID] 中精准移除匹配 Expired 的条目（不误删同供应商其他模型），
+// 并通过 purged=true 通知落盘路径允许将缩减乃至清空后的清单同步写入 state.json；
+// 当 Models 与 Expired 均为空时严格保持原有空回包保护逻辑。
+func (c *Catalog) cacheProbedOutcome(vendorID string, outcome core.ModelProbeOutcome) (wrote bool, purged bool) {
+	wrote, purged, _ = c.cacheProbedOutcomeWithGen(vendorID, outcome, 0)
+	return wrote, purged
+}
+
+// cacheProbedOutcomeWithGen 在探测代次守卫下写入单次探测原子结果。
+//
+// gen > 0 且小于当前已提交代次时，判定为陈旧结果（stale=true），直接丢弃，
+// 防止早发起但晚返回的并发探测用旧清单覆盖更新后的缓存与 state.json。
+func (c *Catalog) cacheProbedOutcomeWithGen(vendorID string, outcome core.ModelProbeOutcome, gen uint64) (wrote bool, purged bool, stale bool) {
+	if len(outcome.Models) == 0 {
+		if len(outcome.Expired) == 0 {
+			logger.Info("模型：%s 探测返回 0 个模型，保留已缓存的 %d 个",
+				vendorID, len(c.Registered(vendorID)))
+			return false, false, false
+		}
+		c.mu.Lock()
+		prevGen := c.cached[vendorID].probeGen
+		if gen > 0 && gen < prevGen {
+			c.mu.Unlock()
+			logger.Debug("模型：%s 忽略陈旧探测代次 %d（当前已提交代次 %d）", vendorID, gen, prevGen)
+			return false, false, true
+		}
+		changed := c.purgeExpiredCachedLocked(vendorID, outcome.Expired, gen)
+		c.mu.Unlock()
+		if changed {
+			logger.Info("模型：%s 已从缓存精准移除过期模型 %v", vendorID, outcome.Expired)
+			return true, true, false
+		}
+		return false, false, false
 	}
 	// 先取倍率再进临界区：ModelCredits 由供应商实现，持 Catalog 锁调用它
 	// 等于把两把锁嵌套在一起，属于可避免的死锁风险。
 	credits := c.creditsFromProvider(vendorID)
 	c.mu.Lock()
+	prevGen := c.cached[vendorID].probeGen
+	if gen > 0 && gen < prevGen {
+		c.mu.Unlock()
+		logger.Debug("模型：%s 忽略陈旧探测代次 %d（当前已提交代次 %d）", vendorID, gen, prevGen)
+		return false, false, true
+	}
+	nextGen := prevGen
+	if gen > nextGen {
+		nextGen = gen
+	}
 	c.cached[vendorID] = cachedVendor{
-		models:  append([]pluginapi.ModelInfo(nil), models...),
-		credits: credits,
+		models:    append([]pluginapi.ModelInfo(nil), outcome.Models...),
+		credits:   credits,
+		fetchedAt: time.Now(),
+		probeGen:  nextGen,
 	}
 	c.mu.Unlock()
+	return true, len(outcome.Expired) > 0, false
+}
+
+// purgeExpiredCachedLocked 仅从指定供应商缓存中精准移除匹配 expired 的模型及倍率（调用方持 c.mu 写锁）。
+func (c *Catalog) purgeExpiredCachedLocked(vendorID string, expired []string, gen uint64) bool {
+	entry, okEntry := c.cached[vendorID]
+	if !okEntry || len(entry.models) == 0 {
+		if gen > entry.probeGen {
+			entry.probeGen = gen
+			c.cached[vendorID] = entry
+		}
+		return false
+	}
+	drop := make(map[string]struct{}, len(expired))
+	for _, id := range expired {
+		if norm := strings.ToLower(strings.TrimSpace(id)); norm != "" {
+			drop[norm] = struct{}{}
+		}
+	}
+	if len(drop) == 0 {
+		return false
+	}
+	kept := make([]pluginapi.ModelInfo, 0, len(entry.models))
+	removed := false
+	for _, model := range entry.models {
+		if _, bad := drop[strings.ToLower(strings.TrimSpace(model.ID))]; bad {
+			removed = true
+			continue
+		}
+		kept = append(kept, model)
+	}
+	if !removed {
+		if gen > entry.probeGen {
+			entry.probeGen = gen
+			c.cached[vendorID] = entry
+		}
+		return false
+	}
+	if len(entry.credits) > 0 {
+		nextCredits := make(map[string]string, len(entry.credits))
+		for id, rate := range entry.credits {
+			if _, bad := drop[strings.ToLower(strings.TrimSpace(id))]; bad {
+				continue
+			}
+			nextCredits[id] = rate
+		}
+		if len(nextCredits) == 0 {
+			entry.credits = nil
+		} else {
+			entry.credits = nextCredits
+		}
+	}
+	entry.models = kept
+	entry.fetchedAt = time.Now()
+	if gen > entry.probeGen {
+		entry.probeGen = gen
+	}
+	c.cached[vendorID] = entry
 	return true
+}
+
+// cacheFresh 报告某供应商的缓存是否在 ttl 内且非空。
+//
+// 只看成功探测的时间点：失败不刷新 fetchedAt，因此失败后下一次调用仍会重试，
+// 不会被「刚失败过」的缓存挡住（失败冷却由 probeAt 单独负责）。
+func (c *Catalog) cacheFresh(vendorID string, ttl time.Duration) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	entry := c.cached[vendorID]
+	if len(entry.models) == 0 || entry.fetchedAt.IsZero() {
+		return false
+	}
+	return time.Since(entry.fetchedAt) < ttl
 }
 
 // creditsFromProvider 读取供应商自报的倍率表（官方模型 ID → 文案）。
@@ -401,11 +542,15 @@ func (c *Catalog) creditsFromProvider(vendorID string) map[string]string {
 // 宿主加载 N 个凭证会调 N 次 model.for_auth，无脑落盘会把一次启动放大成十几次
 // state.json 写入。比较在锁外读完快照后完成，只在确实变化时才进 Mutate。
 func (c *Catalog) persistProbed() {
+	c.persistProbedState(false)
+}
+
+func (c *Catalog) persistProbedState(allowEmpty bool) {
 	if c.store == nil {
 		return
 	}
 	flat := c.CachedState()
-	if len(flat) == 0 || equalCachedModels(c.store.Snapshot().Models, flat) {
+	if (!allowEmpty && len(flat) == 0) || equalCachedModels(c.store.Snapshot().Models, flat) {
 		return
 	}
 	now := time.Now().Format(time.RFC3339)
@@ -451,6 +596,11 @@ const (
 	modelProbeWait = 3 * time.Second
 	// modelProbeTimeout 是补探测自身的上游调用上限。
 	modelProbeTimeout = 30 * time.Second
+	// modelProbeStaleTTL 是控制台清单的保鲜期。取 0 表示每次打开模型页都
+	// 向上游要一份当前目录：活动模型（如 Qoder 的 HungerG、WorkBuddy 的
+	// hy4-preview-f）到期后上游随时可能撤掉或停止放行，缓存一分钟都会让
+	// 列表与实际可用性对不上。失败重试仍受 modelProbeTTL 冷却约束。
+	modelProbeStaleTTL = 0 * time.Second
 )
 
 // EnsureModels 在缓存为空时为某供应商触发一次补探测（不等待完成）。
@@ -464,7 +614,9 @@ const (
 // 串行等待把页面拖慢成 N 倍的上游延迟。
 func (c *Catalog) EnsureModels(vendor core.Vendor) {
 	vendorID := vendor.ID()
-	if len(c.Registered(vendorID)) > 0 {
+	// 缓存还在保鲜期内就不打扰上游；过期（包括「从 state.json 恢复、没有
+	// fetchedAt」的条目）则重拉一次，避免活动模型下架后仍留在控制台。
+	if c.cacheFresh(vendorID, modelProbeStaleTTL) {
 		return
 	}
 
@@ -478,13 +630,13 @@ func (c *Catalog) EnsureModels(vendor core.Vendor) {
 	}
 	pending := make(chan struct{})
 	c.probing[vendorID] = pending
-	go c.probeVendor(vendor, pending)
+	go c.probeVendor(vendor, pending, true)
 }
 
-// WaitProbes 等待所有进行中的补探测，最多等 timeout。
+// WaitProbes 等待所有进行中的补探测，最多等 timeout；全部完成返回 true，超时返回 false。
 //
 // 超时后探测仍在后台跑完并写缓存，下一次刷新即可看到。
-func (c *Catalog) WaitProbes(timeout time.Duration) {
+func (c *Catalog) WaitProbes(timeout time.Duration) bool {
 	c.probeMu.Lock()
 	pending := make([]chan struct{}, 0, len(c.probing))
 	for _, done := range c.probing {
@@ -492,16 +644,18 @@ func (c *Catalog) WaitProbes(timeout time.Duration) {
 	}
 	c.probeMu.Unlock()
 	if len(pending) == 0 {
-		return
+		return true
 	}
-	deadline := time.After(timeout)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	for _, done := range pending {
 		select {
 		case <-done:
-		case <-deadline:
-			return
+		case <-timer.C:
+			return false
 		}
 	}
+	return true
 }
 
 // ProbesRunning 返回当前进行中的补探测数量。
@@ -517,31 +671,42 @@ func (c *Catalog) ProbesRunning() int {
 // 探测不该因此半途而废（同一类问题见额度查询）。
 //
 // 冷却只对失败打点：成功后再来一次补探测应当照常进行，否则一次成功会
-// 把接下来 30 秒的补探测全部挡掉。
-func (c *Catalog) probeVendor(vendor core.Vendor, done chan struct{}) {
+// 把接下来 30 秒的补探测全部挡掉。部分失败时先应用已确认的过期清理/保留清单，
+// 但因 errModels != nil 仍按失败打点冷却，避免反复请求故障端点。
+func (c *Catalog) probeVendor(vendor core.Vendor, done chan struct{}, force bool) {
 	vendorID := vendor.ID()
+	gen := c.nextProbeGen(vendorID)
 	ctx, cancel := context.WithTimeout(context.Background(), modelProbeTimeout)
-	models, errModels := vendor.StaticModels(ctx)
+	outcome, errModels := c.probeModels(ctx, vendor, force)
 	cancel()
 
-	wrote := false
-	if errModels != nil {
-		logger.Info("模型：%s 控制台探测失败：%v", vendorID, errModels)
-	} else {
-		wrote = c.CacheProbedModels(vendorID, models)
+	var wrote, stale bool
+	if len(outcome.Models) > 0 || len(outcome.Expired) > 0 {
+		var purged bool
+		wrote, purged, stale = c.cacheProbedOutcomeWithGen(vendorID, outcome, gen)
 		if wrote {
-			logger.Info("模型：%s 控制台探测已缓存 %d 个模型", vendorID, len(models))
+			c.persistProbedState(purged)
+			logger.Info("模型：%s 控制台探测已更新缓存（当前 %d 个模型）", vendorID, len(outcome.Models))
 		}
 	}
+	if errModels != nil {
+		logger.Info("模型：%s 控制台探测失败：%v", vendorID, errModels)
+	}
 
+	// 只有无错误且成功写入（或全确认过期清空且无错误）时清除失败冷却；
+	// 凡 errModels != nil（含全失败与部分失败）一律记入 30 秒冷却。
+	// 若本次结果因陈旧被代次守卫丢弃（stale=true），说明更新代次已提交，不改写冷却态。
+	succeeded := errModels == nil && (wrote || (len(outcome.Models) == 0 && len(outcome.Expired) > 0))
 	c.probeMu.Lock()
 	if c.probing[vendorID] == done {
 		delete(c.probing, vendorID)
 	}
-	if wrote {
-		delete(c.probeAt, vendorID)
-	} else {
-		c.probeAt[vendorID] = time.Now()
+	if !stale {
+		if succeeded {
+			delete(c.probeAt, vendorID)
+		} else {
+			c.probeAt[vendorID] = time.Now()
+		}
 	}
 	c.probeMu.Unlock()
 	close(done)
@@ -915,14 +1080,123 @@ func (c *Catalog) VendorForAliasScope(scope string) (string, string) {
 	return ids[0], bare
 }
 
-// StaticModels 返回所有启用且有凭证的供应商的模型并集（同名合并）。
+// 整轮探测的并发与复用参数。
+const (
+	// modelSweepConcurrency 是一轮里同时在跑的供应商探测数。
+	//
+	// 串行探测的耗时是各供应商延迟之和：八家 × 每家一两秒，宿主注册就要卡
+	// 十几秒，控制台「读取模型清单」看起来像卡死。并发四路把总耗时压到最慢
+	// 那家的量级，又不至于同时把上游打满。
+	modelSweepConcurrency = 4
+	// modelSweepVendorTimeout 是单家供应商在一轮探测里的上限。
+	//
+	// 一家挂住不能拖垮整轮：超时按探测失败处理，有缓存就回落缓存。
+	modelSweepVendorTimeout = 20 * time.Second
+	// modelSweepTTL 是成功清单的复用窗口。
+	//
+	// 宿主启动时会先 static 再 register，控制台刷新也读同一份数据；没有这个
+	// 窗口，一次启动就把全部供应商的上游请求原样打两遍。窗口内直接复用缓存，
+	// 手动「读取模型清单」与后台强制刷新走 force 绕过。
+	modelSweepTTL = 3 * time.Minute
+)
+
+// probeModels 调用供应商的模型探测，返回单次原子结果 ModelProbeOutcome。
 //
-// 诊断约定：某供应商没出现在结果里时，这里必须留下可读的原因（域未启用 /
-// 没有可用凭证 / 探测失败）。否则用户只看到「模型列表是空的」，无从下手。
-func (c *Catalog) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
-	var all []pluginapi.ModelInfo
-	var firstErr error
-	active := hostbridge.ActiveVendorSet(ctx, "", c.registry)
+// 优先断言 core.ModelProberWithExpired 以原子获取 (Models, Expired, err)；
+// 否则在 force 时优先走 core.ModelRefresher，未实现则回落 StaticModels。
+func (c *Catalog) probeModels(ctx context.Context, vendor core.Vendor, force bool) (core.ModelProbeOutcome, error) {
+	if prober, okProber := core.As[core.ModelProberWithExpired](vendor); okProber {
+		return prober.ProbeModelsWithExpired(ctx, force)
+	}
+	if force {
+		if refresher, okRefresher := core.As[core.ModelRefresher](vendor); okRefresher {
+			models, errRefresh := refresher.RefreshModels(ctx)
+			return core.ModelProbeOutcome{Models: models}, errRefresh
+		}
+	}
+	models, errStatic := vendor.StaticModels(ctx)
+	return core.ModelProbeOutcome{Models: models}, errStatic
+}
+
+// probeVendors 并发探测一批供应商，返回 vendorID → 官方清单。
+//
+// 约定：
+//   - 失败不丢缓存：探测报错时若已有缓存就回落到缓存，errs 里仍记下原因；
+//   - TTL 内且缓存非空的供应商直接复用，不打上游（force 时忽略）；
+//   - 缓存写入在并发段内完成，因为 cacheProbedOutcome 要向供应商取倍率表。
+func (c *Catalog) probeVendors(ctx context.Context, vendors []core.Vendor, force bool) (map[string][]pluginapi.ModelInfo, map[string]error) {
+	results, errs, _ := c.probeVendorsWithPurge(ctx, vendors, force)
+	return results, errs
+}
+
+func (c *Catalog) probeVendorsWithPurge(ctx context.Context, vendors []core.Vendor, force bool) (map[string][]pluginapi.ModelInfo, map[string]error, bool) {
+	results := make(map[string][]pluginapi.ModelInfo, len(vendors))
+	errs := make(map[string]error)
+	var (
+		mu        sync.Mutex
+		wg        sync.WaitGroup
+		anyPurged bool
+	)
+	sem := make(chan struct{}, modelSweepConcurrency)
+
+	for _, vendor := range vendors {
+		vendor := vendor
+		vendorID := vendor.ID()
+		if !force && c.cacheFresh(vendorID, modelSweepTTL) {
+			mu.Lock()
+			results[vendorID] = c.Registered(vendorID)
+			mu.Unlock()
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			gen := c.nextProbeGen(vendorID)
+			probeCtx, cancel := context.WithTimeout(ctx, modelSweepVendorTimeout)
+			outcome, errModels := c.probeModels(probeCtx, vendor, force)
+			cancel()
+
+			var purged, stale bool
+			if len(outcome.Models) > 0 || len(outcome.Expired) > 0 {
+				_, purged, stale = c.cacheProbedOutcomeWithGen(vendorID, outcome, gen)
+			}
+
+			mu.Lock()
+			if purged {
+				anyPurged = true
+			}
+			if errModels != nil {
+				errs[vendorID] = errModels
+				if cached := c.Registered(vendorID); len(cached) > 0 {
+					results[vendorID] = cached
+				}
+				mu.Unlock()
+				return
+			}
+			if stale {
+				results[vendorID] = c.Registered(vendorID)
+			} else {
+				results[vendorID] = outcome.Models
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	return results, errs, anyPurged
+}
+
+// sweepVendors 选出参与整轮探测的供应商（区域启用 + 宿主有可用凭证）。
+//
+// 诊断日志留在这里而不是两个调用方各写一遍：某家供应商没出现在清单里时，
+// 原因必须能从日志读出来（区域未启用 / 没有可用凭证）。
+func (c *Catalog) sweepVendors(ctx context.Context) []core.Vendor {
+	// 管理请求的 context 里带着回调 ID，跟随它能让宿主把凭证列表关联回
+	// 当前请求；后台任务（空 ID）仍然可用。
+	active := hostbridge.ActiveVendorSet(ctx, hostbridge.CallbackID(ctx), c.registry)
+	vendors := make([]core.Vendor, 0, len(active))
 	for _, vendor := range c.registry.Vendors() {
 		if !c.RealmEnabled(vendor.Region()) {
 			logger.Debug("模型：跳过 %s（区域 %q 未启用）", vendor.ID(), vendor.Region())
@@ -932,21 +1206,41 @@ func (c *Catalog) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, erro
 			logger.Debug("模型：跳过 %s（无可用凭证）", vendor.ID())
 			continue
 		}
-		models, errModels := vendor.StaticModels(ctx)
-		if errModels != nil {
-			logger.Info("模型：%s 探测失败：%v", vendor.ID(), errModels)
+		vendors = append(vendors, vendor)
+	}
+	return vendors
+}
+
+// StaticModels 返回所有启用且有凭证的供应商的模型并集（同名合并）。
+//
+// 诊断约定：某供应商没出现在结果里时，这里必须留下可读的原因（域未启用 /
+// 没有可用凭证 / 探测失败）。否则用户只看到「模型列表是空的」，无从下手。
+func (c *Catalog) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	vendors := c.sweepVendors(ctx)
+	results, errs, anyPurged := c.probeVendorsWithPurge(ctx, vendors, false)
+	// 整轮探测结束统一落盘：逐个供应商写会把一次注册放大成 N 次磁盘写入。
+	c.persistProbedState(anyPurged)
+
+	var all []pluginapi.ModelInfo
+	var firstErr error
+	for _, vendor := range vendors {
+		vendorID := vendor.ID()
+		if errModels, failed := errs[vendorID]; failed {
+			logger.Info("模型：%s 探测失败：%v", vendorID, errModels)
 			if firstErr == nil {
 				firstErr = errModels
 			}
+		}
+		models, okModels := results[vendorID]
+		if !okModels {
 			continue
 		}
-		logger.Info("模型：%s 已注册 %d 个模型", vendor.ID(), len(models))
+		if _, failed := errs[vendorID]; !failed {
+			logger.Info("模型：%s 已注册 %d 个模型", vendorID, len(models))
+		}
 		// 缓存官方 ID 清单供管理页回读（注册路径随后会换成别名）。
-		c.cacheProbed(vendor.ID(), models)
-		all = append(all, c.ApplyAliases(vendor.ID(), c.FilterForVendor(vendor.ID(), models))...)
+		all = append(all, c.ApplyAliases(vendorID, c.FilterForVendor(vendorID, models))...)
 	}
-	// 整轮探测结束统一落盘：逐个供应商写会把一次注册放大成 N 次磁盘写入。
-	c.persistProbed()
 	if len(all) == 0 && firstErr != nil {
 		return nil, firstErr
 	}
@@ -957,29 +1251,32 @@ func (c *Catalog) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, erro
 }
 
 // RefreshFromUpstream 主动刷新所有启用且有凭证的供应商模型清单，返回条目数。
+//
+// 与 StaticModels 共用同一套并发探测，区别只在 force：手动刷新必须真的打上游，
+// 不能被 TTL 缓存挡住。
 func (c *Catalog) RefreshFromUpstream(ctx context.Context) (int, error) {
+	vendors := c.sweepVendors(ctx)
+	results, errs, anyPurged := c.probeVendorsWithPurge(ctx, vendors, true)
+	c.persistProbedState(anyPurged)
+
 	total := 0
 	var firstErr error
-	active := hostbridge.ActiveVendorSet(ctx, "", c.registry)
-	for _, vendor := range c.registry.Vendors() {
-		if !c.RealmEnabled(vendor.Region()) || !active[vendor.ID()] {
-			logger.Debug("模型：刷新跳过 %s（区域启用=%t，有凭证=%t）",
-				vendor.ID(), c.RealmEnabled(vendor.Region()), active[vendor.ID()])
-			continue
-		}
-		models, errModels := vendor.StaticModels(ctx)
-		if errModels != nil {
-			logger.Info("模型：刷新 %s 失败：%v", vendor.ID(), errModels)
+	for _, vendor := range vendors {
+		vendorID := vendor.ID()
+		if errModels, failed := errs[vendorID]; failed {
+			logger.Info("模型：刷新 %s 失败：%v", vendorID, errModels)
 			if firstErr == nil {
 				firstErr = errModels
 			}
 			continue
 		}
-		logger.Info("模型：刷新 %s 得到 %d 个模型", vendor.ID(), len(models))
-		c.cacheProbed(vendor.ID(), models)
+		models, okModels := results[vendorID]
+		if !okModels {
+			continue
+		}
+		logger.Info("模型：刷新 %s 得到 %d 个模型", vendorID, len(models))
 		total += len(models)
 	}
-	c.persistProbed()
 	if total == 0 && firstErr != nil {
 		return 0, firstErr
 	}

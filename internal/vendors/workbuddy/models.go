@@ -3,6 +3,7 @@ package workbuddy
 import (
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"freetier2api-plugin/internal/core"
+	"freetier2api-plugin/internal/logger"
 )
 
 // 本文件实现模型目录：从上游探测模型清单、缓存，并提供窗口与档位的查找链。
@@ -20,6 +22,17 @@ type modelCacheEntry struct {
 	models    []ModelInfo
 	fetchedAt time.Time
 	lastFail  time.Time
+	probeGen  uint64
+}
+
+func (r *runtime) nextModelProbeGen(region Region) uint64 {
+	r.modelMu.Lock()
+	defer r.modelMu.Unlock()
+	if r.modelProbeSeq == nil {
+		r.modelProbeSeq = map[Region]uint64{}
+	}
+	r.modelProbeSeq[region]++
+	return r.modelProbeSeq[region]
 }
 
 // 缓存窗口。与上游的探测代价匹配：清单变化很慢，但失败后要尽快允许重试。
@@ -218,41 +231,142 @@ func nonChatModel(entry dynModelEntry) bool {
 // 失败时返回缓存（哪怕已过期）而不是错误：上游偶发抖动不该让整个模型列表消失。
 // 从未成功过则返回错误，由调用方决定是否暴露给用户。
 func (c *Client) FetchModels(region Region) ([]ModelInfo, error) {
+	models, _, errFetch := c.fetchModelsWithExpired(region, false)
+	return models, errFetch
+}
+
+// FetchModelsForce 无视缓存窗口强制打一次上游，并用结果整体替换缓存。
+//
+// 与 FetchModels 的差异只有两点：不读 fetchedAt / lastFail，且失败时不回落
+// 旧清单——「读取模型清单」是用户的显式动作，拿旧数据冒充成功会让下架模型
+// 永远看起来还在。
+func (c *Client) FetchModelsForce(region Region) ([]ModelInfo, error) {
+	models, _, errFetch := c.fetchModelsWithExpired(region, true)
+	return models, errFetch
+}
+
+// fetchModelsWithExpired 拉取某域模型清单，并把当次确认过期的试用模型 ID 原子返回。
+//
+// 严格区分四类结局：
+//   - 全成功（含全因试用期满清空）：直接用最新清单更新缓存并返回 (models, expired, nil)；
+//   - 部分上游失败（如 /v3/config 报试用过期但企业目录 500）：仅精准剔除 expired 并保留
+//     企业目录等未确认失效的旧缓存模型；force=true 时同时返回 partialErr 以便管理层触发
+//     30 秒失败冷却并报告部分失败，force=false 仍可正常回读保留清单；
+//   - 全失败或普通空回包（expired 为空）：保留旧缓存并打点 lastFail；force=true 必须返回
+//     errFetch 绝不吞错，force=false 在有旧缓存时回落旧缓存。
+func (c *Client) fetchModelsWithExpired(region Region, force bool) ([]ModelInfo, []string, error) {
 	rt := c.rt
 	rt.modelMu.Lock()
 	entry, hasCache := rt.modelCache[region]
 	rt.modelMu.Unlock()
 
-	if hasCache && len(entry.models) > 0 {
+	if !force && hasCache && len(entry.models) > 0 {
 		if time.Since(entry.fetchedAt) < modelCacheTTL {
-			return rt.filterBlockedModels(region, entry.models), nil
+			return rt.filterBlockedModels(region, entry.models), nil, nil
 		}
 		// 失败冷却期内不重复打上游。
 		if time.Since(entry.lastFail) < modelCacheFailWindow {
-			return rt.filterBlockedModels(region, entry.models), nil
+			return rt.filterBlockedModels(region, entry.models), nil, nil
 		}
 	}
 
-	models, errFetch := c.fetchModelsFromUpstream(region)
+	gen := rt.nextModelProbeGen(region)
+	models, expired, partialErr, errFetch := c.fetchModelsFromUpstreamWithExpired(region)
 	if errFetch != nil {
 		rt.modelMu.Lock()
 		cached := rt.modelCache[region]
-		cached.lastFail = time.Now()
+		stale := gen < cached.probeGen
+		if !stale {
+			cached.lastFail = time.Now()
+			if len(cached.models) == 0 {
+				cached.models = entry.models
+			}
+			if len(expired) > 0 {
+				cached.models = excludeModels(cached.models, expired)
+			}
+			cached.probeGen = gen
+			rt.modelCache[region] = cached
+		}
+		currentModels := append([]ModelInfo(nil), cached.models...)
+		rt.modelMu.Unlock()
+
+		if stale {
+			if force {
+				return nil, nil, errFetch
+			}
+			if len(currentModels) > 0 {
+				return rt.filterBlockedModels(region, currentModels), nil, nil
+			}
+			return nil, nil, errFetch
+		}
+		if len(expired) > 0 {
+			remaining := []ModelInfo{}
+			if len(currentModels) > 0 {
+				remaining = rt.filterBlockedModels(region, currentModels)
+			}
+			if force {
+				return remaining, expired, partialErr
+			}
+			return remaining, expired, nil
+		}
+		if force {
+			return nil, nil, errFetch
+		}
+		if len(currentModels) > 0 {
+			return rt.filterBlockedModels(region, currentModels), nil, nil
+		}
+		return nil, nil, errFetch
+	}
+
+	if partialErr != nil {
+		rt.modelMu.Lock()
+		cached := rt.modelCache[region]
+		if gen < cached.probeGen {
+			newer := append([]ModelInfo(nil), cached.models...)
+			rt.modelMu.Unlock()
+			filtered := []ModelInfo{}
+			if len(newer) > 0 {
+				filtered = rt.filterBlockedModels(region, newer)
+			}
+			if force {
+				return filtered, nil, partialErr
+			}
+			return filtered, nil, nil
+		}
 		if len(cached.models) == 0 {
 			cached.models = entry.models
 		}
+		prevKept := excludeModels(cached.models, expired)
+		mergedKeep := mergePreservingCached(models, prevKept)
+		cached.models = mergedKeep
+		cached.lastFail = time.Now()
+		cached.probeGen = gen
 		rt.modelCache[region] = cached
 		rt.modelMu.Unlock()
-		if len(cached.models) > 0 {
-			return rt.filterBlockedModels(region, cached.models), nil
+
+		filtered := rt.filterBlockedModels(region, mergedKeep)
+		if force {
+			return filtered, expired, partialErr
 		}
-		return nil, errFetch
+		return filtered, expired, nil
 	}
 
 	rt.modelMu.Lock()
-	rt.modelCache[region] = modelCacheEntry{models: models, fetchedAt: time.Now()}
+	cached := rt.modelCache[region]
+	if gen < cached.probeGen {
+		newer := append([]ModelInfo(nil), cached.models...)
+		rt.modelMu.Unlock()
+		if len(newer) == 0 {
+			return []ModelInfo{}, nil, nil
+		}
+		return rt.filterBlockedModels(region, newer), nil, nil
+	}
+	rt.modelCache[region] = modelCacheEntry{models: models, fetchedAt: time.Now(), probeGen: gen}
 	rt.modelMu.Unlock()
-	return rt.filterBlockedModels(region, models), nil
+	if len(models) == 0 {
+		return []ModelInfo{}, expired, nil
+	}
+	return rt.filterBlockedModels(region, models), expired, nil
 }
 
 // blockedModelTTL 是「上游明确说没有这个模型」的隔离时长。
@@ -260,6 +374,12 @@ func (c *Client) FetchModels(region Region) ([]ModelInfo, error) {
 // 11102（service info not found）是上游路由表缺条目，属于全局事实而不是账号
 // 问题；但上游补回来后我们无从得知，所以隔离而非永久删除。
 const blockedModelTTL = 24 * time.Hour
+
+// trialBlockedTTL 是试用模型被上游判死后的隔离时长。
+//
+// 试用横幅在活动结束后仍会被上游继续下发（实测 hy4-preview-f），但调用
+// 必报 11102；24 小时的常规隔离只会让它隔天再冒出来，按活动周期给足。
+const trialBlockedTTL = 30 * 24 * time.Hour
 
 // blockedKey 生成隔离表的键：同一模型在两个域是两条独立条目。
 func blockedKey(region Region, model string) string {
@@ -276,12 +396,19 @@ func (r *runtime) markModelBlocked(region Region, model string) {
 	if model == "" {
 		return
 	}
+	key := blockedKey(region, model)
+	now := time.Now()
 	r.modelMu.Lock()
-	defer r.modelMu.Unlock()
 	if r.blockedModels == nil {
 		r.blockedModels = map[string]time.Time{}
 	}
-	r.blockedModels[blockedKey(region, model)] = time.Now()
+	r.blockedModels[key] = now
+	r.modelMu.Unlock()
+	// 落盘：试用横幅在活动结束后仍会被上游继续下发，重启后如果只剩内存
+	// 隔离，已经确认下线的模型会重新出现在清单里。
+	if errSave := r.trialFor().noteBlocked(r.trialStatePath(), key, now); errSave != nil {
+		logger.Error("workbuddy：落盘模型隔离状态失败（%s）：%v", key, errSave)
+	}
 }
 
 // filterBlockedModels 摘掉隔离期内的模型；顺带清理过期条目。
@@ -290,13 +417,20 @@ func (r *runtime) markModelBlocked(region Region, model string) {
 func (r *runtime) filterBlockedModels(region Region, models []ModelInfo) []ModelInfo {
 	r.modelMu.Lock()
 	defer r.modelMu.Unlock()
+	r.hydrateBlockedLocked()
 	if len(r.blockedModels) == 0 {
 		return models
 	}
 	now := time.Now()
 	blocked := make(map[string]struct{}, len(r.blockedModels))
 	for key, at := range r.blockedModels {
-		if now.Sub(at) > blockedModelTTL {
+		ttl := blockedModelTTL
+		if _, isTrial := r.trialModels[key]; isTrial {
+			// 试用模型一旦报 11102，基本等于活动结束；24 小时后回归没有意义，
+			// 用更长的隔离期，避免「今天隐藏、明天又出现」。
+			ttl = trialBlockedTTL
+		}
+		if now.Sub(at) > ttl {
 			delete(r.blockedModels, key)
 			continue
 		}
@@ -490,8 +624,10 @@ type v3ConfigResponse struct {
 	ProductFeaturesConfig struct {
 		ModelTrialBanner struct {
 			Banners []struct {
-				ModelID       string `json:"modelId"`
-				TargetModelID string `json:"targetModelId"`
+				ModelID         string `json:"modelId"`
+				TargetModelID   string `json:"targetModelId"`
+				TrialDays       int    `json:"trialDays"`
+				FirstUseTimeKey string `json:"firstUseTimeKey"`
 			} `json:"banners"`
 		} `json:"ModelTrialBanner"`
 	} `json:"productFeaturesConfig"`
@@ -510,14 +646,26 @@ type enterpriseModelsResponse struct {
 
 // fetchModelsFromUpstream 并发探测某个域的模型清单。
 func (c *Client) fetchModelsFromUpstream(region Region) ([]ModelInfo, error) {
+	models, _, _, errFetch := c.fetchModelsFromUpstreamWithExpired(region)
+	return models, errFetch
+}
+
+// fetchModelsFromUpstreamWithExpired 并发探测某个域的模型清单，并返回：
+//   - models：合并、剔除已过期试用并过滤非对话模型后的清单；
+//   - expired：本轮 /v3/config 明确确认已到期的试用模型 ID（小写去重）；
+//   - partialErr：至少一路成功但另有一路出错时的部分失败错误；
+//   - err：本次探测整体失败（或部分失败且无剩余有效模型）时的错误。
+func (c *Client) fetchModelsFromUpstreamWithExpired(region Region) ([]ModelInfo, []string, error, error) {
 	if !c.enabledRealm(region) {
-		return nil, fmt.Errorf("realm %s is disabled by plugin configuration", region)
+		errDisabled := fmt.Errorf("realm %s is disabled by plugin configuration", region)
+		return nil, nil, nil, errDisabled
 	}
 
 	type probeResult struct {
 		// primary 为 true 表示该路是 v3 目录（字段更全，合并时优先）。
 		primary bool
 		models  []ModelInfo
+		expired []string
 		err     error
 	}
 	var (
@@ -526,9 +674,9 @@ func (c *Client) fetchModelsFromUpstream(region Region) ([]ModelInfo, error) {
 		results   []probeResult
 	)
 
-	record := func(primary bool, models []ModelInfo, err error) {
+	record := func(primary bool, models []ModelInfo, expired []string, err error) {
 		mu.Lock()
-		results = append(results, probeResult{primary: primary, models: models, err: err})
+		results = append(results, probeResult{primary: primary, models: models, expired: expired, err: err})
 		mu.Unlock()
 	}
 
@@ -536,8 +684,8 @@ func (c *Client) fetchModelsFromUpstream(region Region) ([]ModelInfo, error) {
 	waitGroup.Add(1)
 	go func() {
 		defer waitGroup.Done()
-		models, errProbe := c.probeV3Config(region, codeBuddyIDEUA)
-		record(true, models, errProbe)
+		models, expired, errProbe := c.probeV3Config(region, codeBuddyIDEUA)
+		record(true, models, expired, errProbe)
 	}()
 
 	if region.IsGlobal() {
@@ -545,8 +693,8 @@ func (c *Client) fetchModelsFromUpstream(region Region) ([]ModelInfo, error) {
 		waitGroup.Add(1)
 		go func() {
 			defer waitGroup.Done()
-			models, errProbe := c.probeV3Config(region, codeBuddyCLIUA)
-			record(true, models, errProbe)
+			models, expired, errProbe := c.probeV3Config(region, codeBuddyCLIUA)
+			record(true, models, expired, errProbe)
 		}()
 	}
 
@@ -555,20 +703,41 @@ func (c *Client) fetchModelsFromUpstream(region Region) ([]ModelInfo, error) {
 	go func() {
 		defer waitGroup.Done()
 		models, errProbe := c.probeEnterpriseModels(region)
-		record(false, models, errProbe)
+		record(false, models, nil, errProbe)
 	}()
 
 	waitGroup.Wait()
 
 	// 先合并两路 v3（IDE 结果在前，字段权威），再用企业端点补缺失。
 	var primaryModels, fallbackModels []ModelInfo
-	var firstErr error
+	var firstErr, firstRealErr error
+	var sawSuccess bool
+	expiredSet := make(map[string]struct{})
+	var expiredTrials []string
 	for _, result := range results {
 		if result.err != nil {
 			if firstErr == nil {
 				firstErr = result.err
 			}
+			// 企业目录 404 表示当前账号没有企业端点，属明确可接受的端点缺失，不视为部分失败；
+			// 主路失败或企业目录返回 500/网络超时等非 404 错误才是真实部分失败。
+			if result.primary || !isNotFoundError(result.err) {
+				if firstRealErr == nil {
+					firstRealErr = result.err
+				}
+			}
 			continue
+		}
+		sawSuccess = true
+		for _, id := range result.expired {
+			norm := strings.ToLower(strings.TrimSpace(id))
+			if norm == "" {
+				continue
+			}
+			if _, exists := expiredSet[norm]; !exists {
+				expiredSet[norm] = struct{}{}
+				expiredTrials = append(expiredTrials, norm)
+			}
 		}
 		if result.primary {
 			primaryModels = append(primaryModels, result.models...)
@@ -577,21 +746,95 @@ func (c *Client) fetchModelsFromUpstream(region Region) ([]ModelInfo, error) {
 		}
 	}
 
-	merged := mergeModelCatalogs(primaryModels, fallbackModels)
-	if len(merged) == 0 {
-		if firstErr != nil {
-			return nil, fmt.Errorf("probe models for %s: %w", region, firstErr)
-		}
-		return nil, fmt.Errorf("probe models for %s: no models returned", region)
+	var partialErr error
+	if sawSuccess && firstRealErr != nil {
+		partialErr = fmt.Errorf("probe models for %s: %w", region, firstRealErr)
 	}
 
-	merged = filterChatModels(merged)
-	if len(merged) == 0 {
-		return nil, fmt.Errorf("probe models for %s: all entries filtered as non-chat", region)
+	merged := mergeModelCatalogs(primaryModels, fallbackModels)
+	if len(expiredTrials) > 0 {
+		merged = excludeModels(merged, expiredTrials)
 	}
+	merged = filterChatModels(merged)
+
+	if len(merged) == 0 {
+		if len(expiredTrials) > 0 {
+			if sawSuccess && partialErr == nil {
+				return []ModelInfo{}, expiredTrials, nil, nil
+			}
+			if partialErr != nil {
+				return nil, expiredTrials, partialErr, partialErr
+			}
+		}
+		if firstErr != nil {
+			return nil, nil, nil, fmt.Errorf("probe models for %s: %w", region, firstErr)
+		}
+		return nil, nil, nil, fmt.Errorf("probe models for %s: no models returned", region)
+	}
+
 	merged = applyCatalogFallbacks(merged, region)
 	sortModels(merged)
-	return merged, nil
+	return merged, expiredTrials, partialErr, nil
+}
+
+// isNotFoundError 判断错误是否表示上游端点明确返回 404 NotFound。
+func isNotFoundError(err error) bool {
+	var failure *core.Failure
+	return errors.As(err, &failure) && failure.Kind == core.FailureKindNotFound
+}
+
+// excludeModels 按大小写不敏感的模型 ID 剔除已确认过期的试用模型。
+func excludeModels(models []ModelInfo, expired []string) []ModelInfo {
+	if len(models) == 0 || len(expired) == 0 {
+		return models
+	}
+	drop := make(map[string]struct{}, len(expired))
+	for _, id := range expired {
+		if norm := strings.ToLower(strings.TrimSpace(id)); norm != "" {
+			drop[norm] = struct{}{}
+		}
+	}
+	if len(drop) == 0 {
+		return models
+	}
+	kept := make([]ModelInfo, 0, len(models))
+	for _, model := range models {
+		if _, bad := drop[strings.ToLower(strings.TrimSpace(model.ID))]; bad {
+			continue
+		}
+		kept = append(kept, model)
+	}
+	return kept
+}
+
+// mergePreservingCached 在部分上游失败但已有部分新结果时，保留旧缓存中未在本次新清单中出现
+// 的非过期普通模型，防止企业目录瞬时 500 导致企业独有模型消失。
+func mergePreservingCached(fresh, prev []ModelInfo) []ModelInfo {
+	if len(prev) == 0 {
+		return fresh
+	}
+	out := make([]ModelInfo, 0, len(fresh)+len(prev))
+	seen := make(map[string]struct{}, len(fresh)+len(prev))
+	for _, m := range fresh {
+		key := strings.ToLower(strings.TrimSpace(m.ID))
+		if key != "" {
+			seen[key] = struct{}{}
+		}
+		out = append(out, m)
+	}
+	for _, m := range prev {
+		key := strings.ToLower(strings.TrimSpace(m.ID))
+		if key == "" {
+			continue
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, m)
+	}
+	sortModels(out)
+	return out
 }
 
 // probeCredential 取一个用于探测的凭证。
@@ -602,28 +845,28 @@ func (c *Client) probeCredential(region Region) *Credential {
 	return &Credential{}
 }
 
-// probeV3Config 拉取 /v3/config 并解析模型清单。
-func (c *Client) probeV3Config(region Region, userAgent string) ([]ModelInfo, error) {
+// probeV3Config 拉取 /v3/config 并解析模型清单，同时返回本轮确认过期的试用模型 ID。
+func (c *Client) probeV3Config(region Region, userAgent string) ([]ModelInfo, []string, error) {
 	// 探测需要一个凭证：没有凭证就无法请求上游。
 	cred := c.probeCredential(region)
 	if cred == nil {
-		return nil, fmt.Errorf("no credential available for model probe")
+		return nil, nil, fmt.Errorf("no credential available for model probe")
 	}
 	endpoints := GetEndpoints(region)
 	req, errReq := http.NewRequestWithContext(c.opts.Context, http.MethodGet, endpoints.ChatBase+v3ConfigPath, nil)
 	if errReq != nil {
-		return nil, fmt.Errorf("build v3 config request: %w", errReq)
+		return nil, nil, fmt.Errorf("build v3 config request: %w", errReq)
 	}
 	c.applyV3ConfigHeaders(req, cred, userAgent)
 
 	data, errDo := c.doJSONWithLimit(req, configBodyLimit)
 	if errDo != nil {
-		return nil, errDo
+		return nil, nil, errDo
 	}
 
 	var payload v3ConfigResponse
 	if errUnmarshal := json.Unmarshal(data, &payload); errUnmarshal != nil {
-		return nil, fmt.Errorf("decode v3 config: %w", errUnmarshal)
+		return nil, nil, fmt.Errorf("decode v3 config: %w", errUnmarshal)
 	}
 	models := make([]ModelInfo, 0, len(payload.Models))
 	for _, entry := range payload.Models {
@@ -634,9 +877,20 @@ func (c *Client) probeV3Config(region Region, userAgent string) ([]ModelInfo, er
 	}
 	// 试用模型横幅：实际可调用但不在 data.models 里，元数据从 target 继承，
 	// 但计费与营销字段必须清空（它们描述的是「转正后」的状态）。
+	var expired []string
 	for _, banner := range payload.ProductFeaturesConfig.ModelTrialBanner.Banners {
 		trialID := strings.TrimSpace(banner.ModelID)
-		if trialID == "" || containsModelID(models, trialID) {
+		if trialID == "" {
+			continue
+		}
+		// 试用期从首次使用起算，到期后上游不再适合展示（调用也会被拒）。
+		// 过期检查置于 containsModelID 之前，确保即便 data.models 或企业目录同时下发同 ID 也能识别剔除。
+		c.rt.registerTrialModel(region, trialID)
+		if c.rt.trialExpired(string(region), trialID, banner.TrialDays) {
+			expired = append(expired, strings.ToLower(trialID))
+			continue
+		}
+		if containsModelID(models, trialID) {
 			continue
 		}
 		targetID := strings.TrimSpace(banner.TargetModelID)
@@ -649,7 +903,7 @@ func (c *Client) probeV3Config(region Region, userAgent string) ([]ModelInfo, er
 		}
 		models = append(models, trial)
 	}
-	return models, nil
+	return models, expired, nil
 }
 
 // probeEnterpriseModels 拉取企业模型目录。

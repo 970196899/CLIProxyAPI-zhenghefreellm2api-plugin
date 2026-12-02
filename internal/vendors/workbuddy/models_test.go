@@ -1,6 +1,11 @@
 package workbuddy
 
 import (
+	"context"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -179,5 +184,235 @@ func TestFilterBlockedModels(t *testing.T) {
 	rt.markModelBlocked(RegionGlobal, "deepseek-v4-flash")
 	if got := rt.filterBlockedModels(RegionGlobal, models); len(got) != 2 {
 		t.Fatalf("全隔离时应原样返回，得到 %#v", got)
+	}
+}
+
+// TestRefreshModelsCoexistsWithCustomCreditsAndAutoFloating 锁定 WorkBuddy 强制刷新绕过
+// 1 小时 modelCacheTTL，且仍完整保留企业端点扣费倍率纠偏（hy4flash-free → 0.00X）与
+// auto 的「浮动倍率」展示（同时 ModelCredits 不带 auto 哨兵）。
+func TestRefreshModelsCoexistsWithCustomCreditsAndAutoFloating(t *testing.T) {
+	var _ core.ModelRefresher = (*adapter)(nil)
+
+	rt := newRuntime(core.Env{})
+	rt.modelMu.Lock()
+	rt.modelCache[RegionCN] = modelCacheEntry{
+		models: []ModelInfo{
+			{ID: "expired-trial", Name: "Expired Trial", Credits: "x0.01"},
+			{ID: "hy4flash-free", Name: "HY4 Flash Free", Credits: "x0.03"},
+		},
+		fetchedAt: time.Now().Add(-5 * time.Minute),
+	}
+	rt.modelMu.Unlock()
+	inst := &adapter{rt: rt, region: RegionCN}
+
+	installHostHTTP(t, func(_, rawURL string) (int, string) {
+		switch {
+		case strings.Contains(rawURL, v3ConfigPath):
+			return http.StatusOK, `{"code":0,"data":{"models":[{"id":"hy4flash-free","name":"HY4 Flash Free","credits":"x0.03"},{"id":"auto","name":"Auto"}]}}`
+		case strings.Contains(rawURL, enterpriseModelsPathCN):
+			return http.StatusOK, `{"code":0,"data":{"models":[{"id":"hy4flash-free","name":"企业名","credits":"x0.00"}]}}`
+		default:
+			return http.StatusNotFound, `{"code":404}`
+		}
+	})
+
+	refreshed, errRefresh := inst.RefreshModels(context.Background())
+	if errRefresh != nil {
+		t.Fatalf("RefreshModels error = %v", errRefresh)
+	}
+	var hasExpired, hasFree bool
+	for _, m := range refreshed {
+		if m.ID == "expired-trial" {
+			hasExpired = true
+		}
+		if m.ID == "hy4flash-free" {
+			hasFree = true
+		}
+	}
+	if hasExpired || !hasFree {
+		t.Fatalf("RefreshModels must drop expired-trial and include hy4flash-free, got %+v", refreshed)
+	}
+
+	credits := inst.ModelCredits()
+	if got := credits["hy4flash-free"]; got != "0.00X" {
+		t.Fatalf("ModelCredits[hy4flash-free] = %q; want 0.00X (enterprise override)", got)
+	}
+	if _, hasAuto := credits["auto"]; hasAuto {
+		t.Fatalf("ModelCredits must not include auto sentinel, got %q", credits["auto"])
+	}
+
+	var autoDisplay string
+	for _, cm := range inst.ConsoleModels() {
+		if cm.ID == "auto" {
+			autoDisplay = cm.Credits
+		}
+	}
+	if autoDisplay != "浮动倍率" {
+		t.Fatalf("ConsoleModels auto credits = %q; want 浮动倍率", autoDisplay)
+	}
+}
+
+// TestFetchModelsFromUpstreamDropsExpiredTrialEvenInEnterpriseFallback 锁定最终聚合路径：
+// 即使企业模型目录与 /v3/config 同时返回已过期的试用模型 ID，合并与剔除后仍必须排除该过期试用模型，
+// 且不破坏未过期试用模型与企业真实扣费倍率纠偏。
+func TestFetchModelsFromUpstreamDropsExpiredTrialEvenInEnterpriseFallback(t *testing.T) {
+	rt := newRuntime(core.Env{})
+	rt.trial.mu.Lock()
+	rt.trial.loadLocked("")
+	rt.trial.state.FirstUse[trialKey("cn", "hy4-preview-f")] = time.Now().AddDate(0, 0, -15).UTC().Format(time.RFC3339)
+	rt.trial.mu.Unlock()
+
+	installHostHTTP(t, func(_, rawURL string) (int, string) {
+		switch {
+		case strings.Contains(rawURL, v3ConfigPath):
+			return http.StatusOK, `{"code":0,"data":{"models":[{"id":"hy4flash-free","name":"HY4 Flash Free","credits":"x0.03"},{"id":"glm-5.3","name":"GLM 5.3","credits":"x0.05"}],"productFeaturesConfig":{"ModelTrialBanner":{"banners":[{"modelId":"hy4-preview-f","targetModelId":"glm-5.3","trialDays":14},{"modelId":"active-trial","targetModelId":"glm-5.3","trialDays":14}]}}}}`
+		case strings.Contains(rawURL, enterpriseModelsPathCN):
+			return http.StatusOK, `{"code":0,"data":{"models":[{"id":"hy4-preview-f","name":"HY4 Preview Ent","credits":"x0.10"},{"id":"hy4flash-free","name":"企业名","credits":"x0.00"},{"id":"ent-only","name":"Ent Only","credits":"x0.20"}]}}`
+		default:
+			return http.StatusNotFound, `{"code":404}`
+		}
+	})
+
+	client := NewClient(rt, Options{Context: context.Background()})
+	models, errFetch := client.FetchModelsForce(RegionCN)
+	if errFetch != nil {
+		t.Fatalf("FetchModelsForce error = %v", errFetch)
+	}
+	byID := make(map[string]ModelInfo, len(models))
+	for _, m := range models {
+		byID[m.ID] = m
+	}
+	if _, leaked := byID["hy4-preview-f"]; leaked {
+		t.Fatalf("expired trial model hy4-preview-f must not resurrect via enterprise catalog: %+v", models)
+	}
+	if _, okActive := byID["active-trial"]; !okActive {
+		t.Fatalf("active-trial must be present: %+v", models)
+	}
+	if _, okEnt := byID["ent-only"]; !okEnt {
+		t.Fatalf("ent-only must be present: %+v", models)
+	}
+	if got := byID["hy4flash-free"].Credits; got != "x0.00" {
+		t.Fatalf("hy4flash-free credits = %q; want x0.00", got)
+	}
+}
+
+// TestFetchModelsPartialFailurePurgesExpiredTrialWithoutDroppingEnterpriseCache 锁定部分上游失败：
+// /v3/config 成功报告 hy4-preview-f 试用过期且无其他有效模型，而企业目录返回 500 时：
+//   - 必须从缓存精准剔除 hy4-preview-f，并完好保留企业目录原缓存的 ent-keep；
+//   - ProbeModelsWithExpired(ctx, true) 必须同时返回非 nil error、保留后的清单与 Expired=["hy4-preview-f"]。
+func TestFetchModelsPartialFailurePurgesExpiredTrialWithoutDroppingEnterpriseCache(t *testing.T) {
+	var _ core.ModelProberWithExpired = (*adapter)(nil)
+
+	rt := newRuntime(core.Env{})
+	rt.trial.mu.Lock()
+	rt.trial.loadLocked("")
+	rt.trial.state.FirstUse[trialKey("cn", "hy4-preview-f")] = time.Now().AddDate(0, 0, -15).UTC().Format(time.RFC3339)
+	rt.trial.mu.Unlock()
+
+	rt.modelMu.Lock()
+	rt.modelCache[RegionCN] = modelCacheEntry{
+		models: []ModelInfo{
+			{ID: "hy4-preview-f", Name: "HY4 Preview"},
+			{ID: "ent-keep", Name: "Enterprise Keep", Credits: "x0.20"},
+		},
+		fetchedAt: time.Now().Add(-5 * time.Minute),
+	}
+	rt.modelMu.Unlock()
+	inst := &adapter{rt: rt, region: RegionCN}
+
+	installHostHTTP(t, func(_, rawURL string) (int, string) {
+		switch {
+		case strings.Contains(rawURL, v3ConfigPath):
+			return http.StatusOK, `{"code":0,"data":{"models":[],"productFeaturesConfig":{"ModelTrialBanner":{"banners":[{"modelId":"hy4-preview-f","targetModelId":"glm-5.3","trialDays":14}]}}}}`
+		case strings.Contains(rawURL, enterpriseModelsPathCN):
+			return http.StatusInternalServerError, `{"error":"enterprise 500"}`
+		default:
+			return http.StatusNotFound, `{"code":404}`
+		}
+	})
+
+	outcome, errProbe := inst.ProbeModelsWithExpired(context.Background(), true)
+	if errProbe == nil {
+		t.Fatal("partial failure (enterprise 500) must return non-nil error so Catalog triggers cooldown")
+	}
+	if len(outcome.Expired) != 1 || outcome.Expired[0] != "hy4-preview-f" {
+		t.Fatalf("outcome.Expired = %v; want [hy4-preview-f]", outcome.Expired)
+	}
+	if len(outcome.Models) != 1 || outcome.Models[0].ID != "ent-keep" {
+		t.Fatalf("outcome.Models = %+v; want [ent-keep] without hy4-preview-f", outcome.Models)
+	}
+
+	cached := rt.cachedModels()[RegionCN]
+	if len(cached) != 1 || cached[0].ID != "ent-keep" {
+		t.Fatalf("rt.modelCache[CN] after partial failure = %+v; want [ent-keep]", cached)
+	}
+}
+
+// TestWorkBuddyStaleConcurrentProbeDoesNotOverwriteNewerCacheAndConsole 锁定 WorkBuddy 自身
+// rt.modelCache 的代次守卫：先发起的旧探测（返回 stale-model）晚于后发起的新探测（返回 fresh-model）
+// 到达时，绝不得覆盖 rt.modelCache 或让 ConsoleModels 回退显示旧模型。
+func TestWorkBuddyStaleConcurrentProbeDoesNotOverwriteNewerCacheAndConsole(t *testing.T) {
+	rt := newRuntime(core.Env{})
+	inst := &adapter{rt: rt, region: RegionCN}
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	t.Cleanup(release)
+
+	var v3Calls atomic.Int32
+	installHostHTTP(t, func(_, rawURL string) (int, string) {
+		if !strings.Contains(rawURL, v3ConfigPath) {
+			return http.StatusNotFound, `{"code":404}`
+		}
+		if v3Calls.Add(1) == 1 {
+			close(firstEntered)
+			select {
+			case <-releaseFirst:
+			case <-time.After(2 * time.Second):
+			}
+			return http.StatusOK, `{"code":0,"data":{"models":[{"id":"stale-model","name":"Stale Model"}]}}`
+		}
+		return http.StatusOK, `{"code":0,"data":{"models":[{"id":"fresh-model","name":"Fresh Model"}]}}`
+	})
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := inst.ProbeModelsWithExpired(context.Background(), true)
+		errCh <- err
+	}()
+
+	select {
+	case <-firstEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("probe 1 did not enter upstream handler")
+	}
+
+	out2, err2 := inst.ProbeModelsWithExpired(context.Background(), true)
+	if err2 != nil {
+		t.Fatalf("probe 2 error = %v", err2)
+	}
+	if len(out2.Models) != 1 || out2.Models[0].ID != "fresh-model" {
+		t.Fatalf("probe 2 models = %+v; want [fresh-model]", out2.Models)
+	}
+
+	release()
+	select {
+	case err1 := <-errCh:
+		if err1 != nil {
+			t.Fatalf("probe 1 error = %v", err1)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("probe 1 did not return after release")
+	}
+
+	cached := rt.cachedModels()[RegionCN]
+	if len(cached) != 1 || cached[0].ID != "fresh-model" {
+		t.Fatalf("rt.modelCache[CN] was overwritten by stale probe: got %+v; want [fresh-model]", cached)
+	}
+	console := inst.ConsoleModels()
+	if len(console) != 1 || console[0].ID != "fresh-model" {
+		t.Fatalf("ConsoleModels() regressed to stale model: got %+v; want [fresh-model]", console)
 	}
 }

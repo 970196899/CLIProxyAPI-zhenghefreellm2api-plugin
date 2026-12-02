@@ -51,6 +51,36 @@ type ModelsProvider interface {
 	ModelsForAuth(ctx context.Context, cred *Credential) ([]pluginapi.ModelInfo, error)
 }
 
+// ModelRefresher 由「模型清单带缓存」的供应商实现。
+//
+// StaticModels 允许命中供应商自己的缓存（WorkBuddy 1 小时、Trae 10 分钟），
+// 这对常规调用是对的，但控制台「读取模型清单」是用户显式要求「现在去上游拿
+// 一份」——继续返回缓存会让下架/到期的活动模型一直留在列表里。实现本接口
+// 的供应商必须绕过一切缓存打一次上游，并用结果整体替换缓存。
+//
+// 未实现时调用方回落到 StaticModels。
+type ModelRefresher interface {
+	RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, error)
+}
+
+// ModelProbeOutcome 是一次模型探测的原子结果。
+//
+// Models 为当前可用清单，Expired 为本次上游明确确认已到期/下线的模型 ID；
+// 两者绑定在同一次返回值里，并发探测时绝不会互相覆盖或错配。
+type ModelProbeOutcome struct {
+	Models  []pluginapi.ModelInfo
+	Expired []string
+}
+
+// ModelProberWithExpired 由能在单次探测中同时上报已确认过期模型 ID 的供应商实现。
+//
+// force=true 对应强制刷新（绕过供应商本地缓存直连上游），force=false 对应普通探测。
+// 允许在部分上游失败时同时返回非空 ModelProbeOutcome 与非 nil error：调用方应先应用
+// 已确认的过期清理/有效清单，同时按失败语义记录冷却与错误。
+type ModelProberWithExpired interface {
+	ProbeModelsWithExpired(ctx context.Context, force bool) (ModelProbeOutcome, error)
+}
+
 // LoginProvider 由提供多步登录（设备码 / OAuth）的供应商实现。
 //
 // **实现它即表示支持登录**：控制台据此显示「添加账号」入口。

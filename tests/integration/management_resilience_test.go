@@ -20,11 +20,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"freetier2api-plugin/cpasdk/pluginabi"
 	"freetier2api-plugin/cpasdk/pluginapi"
+	"freetier2api-plugin/internal/app"
 )
 
 // traeQuotaFixture 是 Trae 额度接口的最小响应（product_type=2 为积分包）。
@@ -482,5 +485,419 @@ func TestDisabledCredentialSkipsQuota(t *testing.T) {
 		if account.Quota != nil {
 			t.Fatalf("a disabled credential must not be queried for quota, got %+v", account.Quota)
 		}
+	}
+}
+
+// TestModelsRefreshDropsRemovedModelsAndGetModelsReprobes 验证：
+//   - POST /models/refresh 直连上游拿到最新模型；
+//   - GET /models 因保鲜期为 0 秒自动触发后台 RefreshModels，下线模型随即消失；
+//   - 上游 500 故障时旧缓存得以保留，且 30 秒冷却内不再重复请求上游。
+func TestModelsRefreshDropsRemovedModelsAndGetModelsReprobes(t *testing.T) {
+	host := installFakeHost(t)
+	setupTestPlugin(t)
+	host.addAccount("1", "cn-account", sampleCredentialJSON("cn", "cn1"))
+
+	var (
+		phase atomic.Int32
+		hits  atomic.Int32
+	)
+	phase.Store(1)
+	host.setUpstream(func(method, url, body string) fakeUpstreamResponse {
+		if !strings.Contains(url, "/v3/config") {
+			return fakeUpstreamResponse{Status: http.StatusNotFound, Body: `{"code":404}`}
+		}
+		hits.Add(1)
+		switch phase.Load() {
+		case 1:
+			return fakeUpstreamResponse{
+				Status: http.StatusOK,
+				Body:   `{"code":0,"data":{"models":[{"id":"trial-a","name":"Trial A"},{"id":"keep-b","name":"Keep B"}]}}`,
+			}
+		case 2:
+			return fakeUpstreamResponse{
+				Status: http.StatusOK,
+				Body:   `{"code":0,"data":{"models":[{"id":"keep-b","name":"Keep B"}]}}`,
+			}
+		default:
+			return fakeUpstreamResponse{Status: http.StatusInternalServerError, Body: `{"error":"boom"}`}
+		}
+	})
+
+	// 第 1 轮：POST /models/refresh 缓存 trial-a 与 keep-b。
+	if resp := managementCall(t, "POST", "/models/refresh"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("refresh = %d: %s", resp.StatusCode, resp.Body)
+	}
+	hasModel := func(vendorID, id string) bool {
+		for _, m := range testApp.RegisteredModels(vendorID) {
+			if m.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasModel("workbuddycn", "trial-a") || !hasModel("workbuddycn", "keep-b") {
+		t.Fatalf("initial refresh missing expected models: %+v", testApp.RegisteredModels("workbuddycn"))
+	}
+
+	// 第 2 轮：上游移除 trial-a；打开控制台（GET /models）必须自动触发补探测清出 trial-a。
+	phase.Store(2)
+	if resp := managementCall(t, "GET", "/models"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /models phase 2 = %d: %s", resp.StatusCode, resp.Body)
+	}
+	if !waitFor(t, 5*time.Second, func() bool {
+		return !hasModel("workbuddycn", "trial-a") && hasModel("workbuddycn", "keep-b")
+	}) {
+		t.Fatalf("GET /models must reprobe and drop trial-a, got %+v", testApp.RegisteredModels("workbuddycn"))
+	}
+
+	// 第 3 轮：上游 500 故障，GET /models 保留 keep-b，且 30s 冷却内二次 GET 不再打上游。
+	phase.Store(3)
+	hits.Store(0)
+	resp1 := managementCall(t, "GET", "/models")
+	if resp1.StatusCode != http.StatusOK || !strings.Contains(string(resp1.Body), "keep-b") {
+		t.Fatalf("GET /models phase 3 first call must keep keep-b: status=%d body=%s", resp1.StatusCode, resp1.Body)
+	}
+	if !waitFor(t, 3*time.Second, func() bool { return hits.Load() >= 1 }) {
+		t.Fatal("expected phase 3 first GET /models to trigger upstream probe")
+	}
+	time.Sleep(150 * time.Millisecond)
+	hitsAfterFirst := hits.Load()
+
+	resp2 := managementCall(t, "GET", "/models")
+	if resp2.StatusCode != http.StatusOK || !strings.Contains(string(resp2.Body), "keep-b") {
+		t.Fatalf("GET /models phase 3 second call must keep keep-b: status=%d body=%s", resp2.StatusCode, resp2.Body)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if hits.Load() != hitsAfterFirst {
+		t.Fatalf("second GET /models within 30s failure cooldown must not reprobe upstream: before=%d after=%d", hitsAfterFirst, hits.Load())
+	}
+}
+
+// TestExpiredAllTrialModelsPurgedWithoutFallbackWhileNetworkErrorKeepsCache 覆盖三条端到端路径：
+//   - 场景一：全部模型均因试用期满被排除时，彻底从 WorkBuddy 缓存、/models 与 state.json 清除，不回退旧缓存；
+//   - 场景二：部分上游失败（/v3/config 报试用过期 + 企业端点 500）时，精准剔除过期试用、保留企业目录普通模型，
+//     同时向刷新接口报错并在连续 GET /models 时触发 30 秒失败冷却；
+//   - 场景三：全部上游 500 故障时，保留旧缓存且连续两次 GET /models 在 30 秒冷却内不再重复打上游。
+func TestExpiredAllTrialModelsPurgedWithoutFallbackWhileNetworkErrorKeepsCache(t *testing.T) {
+	t.Run("all_trial_expired_purged_without_fallback", func(t *testing.T) {
+		stateDir := t.TempDir()
+		expiredAt := time.Now().AddDate(0, 0, -8).UTC().Format(time.RFC3339)
+		trialSeed := `{"first_use":{"cn|hy4-preview-f":"` + expiredAt + `"},"blocked":{}}`
+		if errWrite := os.WriteFile(filepath.Join(stateDir, "trial_use.json"), []byte(trialSeed), 0o600); errWrite != nil {
+			t.Fatalf("seed trial_use.json: %v", errWrite)
+		}
+
+		host := installFakeHost(t)
+		setupTestPlugin(t, func(cfg *app.Config) { cfg.StateDir = stateDir })
+		host.addAccount("1", "cn-account", sampleCredentialJSON("cn", "cn1"))
+
+		var phase atomic.Int32
+		phase.Store(1)
+		host.setUpstream(func(method, url, body string) fakeUpstreamResponse {
+			switch {
+			case strings.Contains(url, "/v3/config"):
+				if phase.Load() == 1 {
+					return fakeUpstreamResponse{
+						Status: http.StatusOK,
+						Body:   `{"code":0,"data":{"models":[{"id":"hy4-preview-f","name":"HY4 Preview"}]}}`,
+					}
+				}
+				return fakeUpstreamResponse{
+					Status: http.StatusOK,
+					Body:   `{"code":0,"data":{"models":[],"productFeaturesConfig":{"ModelTrialBanner":{"banners":[{"modelId":"hy4-preview-f","targetModelId":"glm-5.3","trialDays":7}]}}}}`,
+				}
+			case strings.Contains(url, "models"):
+				return fakeUpstreamResponse{Status: http.StatusOK, Body: `{"code":0,"data":{"models":[]}}`}
+			default:
+				return fakeUpstreamResponse{Status: http.StatusNotFound, Body: `{"code":404}`}
+			}
+		})
+
+		if resp := managementCall(t, "POST", "/models/refresh"); resp.StatusCode != http.StatusOK {
+			t.Fatalf("phase 1 refresh = %d: %s", resp.StatusCode, resp.Body)
+		}
+		if got := managementCall(t, "GET", "/models"); !strings.Contains(string(got.Body), "hy4-preview-f") {
+			t.Fatalf("phase 1 GET /models missing hy4-preview-f: %s", got.Body)
+		}
+		statePath := filepath.Join(stateDir, "state.json")
+		if !waitFor(t, 5*time.Second, func() bool {
+			raw, errRead := os.ReadFile(statePath)
+			return errRead == nil && strings.Contains(string(raw), "hy4-preview-f")
+		}) {
+			t.Fatalf("phase 1 state.json did not persist hy4-preview-f: %s", statePath)
+		}
+
+		// 第 2 轮：上游改以已到期试用横幅下发 hy4-preview-f（首次加载 trialStore 并判过期），必须彻底清零。
+		phase.Store(2)
+		if resp := managementCall(t, "POST", "/models/refresh"); resp.StatusCode != http.StatusOK {
+			t.Fatalf("phase 2 refresh = %d: %s", resp.StatusCode, resp.Body)
+		}
+		if regs := testApp.RegisteredModels("workbuddycn"); len(regs) != 0 {
+			t.Fatalf("workbuddycn cache must be empty after all trial models expired, got %+v", regs)
+		}
+		got2 := managementCall(t, "GET", "/models")
+		if got2.StatusCode != http.StatusOK {
+			t.Fatalf("phase 2 GET /models = %d: %s", got2.StatusCode, got2.Body)
+		}
+		if strings.Contains(string(got2.Body), "hy4-preview-f") {
+			t.Fatalf("phase 2 GET /models must not resurrect expired hy4-preview-f: %s", got2.Body)
+		}
+		if !waitFor(t, 5*time.Second, func() bool {
+			raw, errRead := os.ReadFile(statePath)
+			return errRead == nil && !strings.Contains(string(raw), "hy4-preview-f")
+		}) {
+			raw, _ := os.ReadFile(statePath)
+			t.Fatalf("state.json must purge expired hy4-preview-f within 5s, got: %s", string(raw))
+		}
+	})
+
+	t.Run("partial_failure_purges_expired_keeps_enterprise_and_cools_down", func(t *testing.T) {
+		stateDir := t.TempDir()
+		expiredAt := time.Now().AddDate(0, 0, -8).UTC().Format(time.RFC3339)
+		trialSeed := `{"first_use":{"cn|hy4-preview-f":"` + expiredAt + `"},"blocked":{}}`
+		if errWrite := os.WriteFile(filepath.Join(stateDir, "trial_use.json"), []byte(trialSeed), 0o600); errWrite != nil {
+			t.Fatalf("seed trial_use.json: %v", errWrite)
+		}
+
+		host := installFakeHost(t)
+		setupTestPlugin(t, func(cfg *app.Config) { cfg.StateDir = stateDir })
+		host.addAccount("1", "cn-account", sampleCredentialJSON("cn", "cn1"))
+
+		var (
+			phase atomic.Int32
+			hits  atomic.Int32
+		)
+		phase.Store(1)
+		host.setUpstream(func(method, url, body string) fakeUpstreamResponse {
+			switch {
+			case strings.Contains(url, "/v3/config"):
+				hits.Add(1)
+				if phase.Load() == 1 {
+					return fakeUpstreamResponse{
+						Status: http.StatusOK,
+						Body:   `{"code":0,"data":{"models":[{"id":"hy4-preview-f","name":"HY4 Preview"}]}}`,
+					}
+				}
+				return fakeUpstreamResponse{
+					Status: http.StatusOK,
+					Body:   `{"code":0,"data":{"models":[],"productFeaturesConfig":{"ModelTrialBanner":{"banners":[{"modelId":"hy4-preview-f","targetModelId":"glm-5.3","trialDays":7}]}}}}`,
+				}
+			case strings.Contains(url, "models"):
+				if phase.Load() == 1 {
+					return fakeUpstreamResponse{
+						Status: http.StatusOK,
+						Body:   `{"code":0,"data":{"models":[{"id":"ent-keep","name":"Enterprise Keep","credits":"x0.20"}]}}`,
+					}
+				}
+				return fakeUpstreamResponse{Status: http.StatusInternalServerError, Body: `{"error":"enterprise 500"}`}
+			default:
+				return fakeUpstreamResponse{Status: http.StatusNotFound, Body: `{"code":404}`}
+			}
+		})
+
+		if resp := managementCall(t, "POST", "/models/refresh"); resp.StatusCode != http.StatusOK {
+			t.Fatalf("phase 1 refresh = %d: %s", resp.StatusCode, resp.Body)
+		}
+		if len(testApp.RegisteredModels("workbuddycn")) != 2 {
+			t.Fatalf("phase 1 must cache both models, got %+v", testApp.RegisteredModels("workbuddycn"))
+		}
+		statePath := filepath.Join(stateDir, "state.json")
+		if !waitFor(t, 5*time.Second, func() bool {
+			raw, errRead := os.ReadFile(statePath)
+			return errRead == nil && strings.Contains(string(raw), "hy4-preview-f") && strings.Contains(string(raw), "ent-keep")
+		}) {
+			t.Fatalf("phase 1 state.json did not persist both models: %s", statePath)
+		}
+
+		// 第 2 轮部分失败：/v3/config 报试用过期、企业端点 500。
+		phase.Store(2)
+		refreshResp := managementCall(t, "POST", "/models/refresh")
+		if refreshResp.StatusCode == http.StatusOK {
+			t.Fatalf("partial failure POST /models/refresh must report error, got 200: %s", refreshResp.Body)
+		}
+		regs := testApp.RegisteredModels("workbuddycn")
+		if len(regs) != 1 || regs[0].ID != "ent-keep" {
+			t.Fatalf("partial failure must purge hy4-preview-f and keep ent-keep, got %+v", regs)
+		}
+		if !waitFor(t, 5*time.Second, func() bool {
+			raw, errRead := os.ReadFile(statePath)
+			return errRead == nil && !strings.Contains(string(raw), "hy4-preview-f") && strings.Contains(string(raw), "ent-keep")
+		}) {
+			raw, _ := os.ReadFile(statePath)
+			t.Fatalf("state.json must drop hy4-preview-f and keep ent-keep within 5s: %s", string(raw))
+		}
+
+		// 连续两次 GET /models：第 1 次触发部分失败后进入 30s 冷却，第 2 次不得重复请求上游。
+		hits.Store(0)
+		g1 := managementCall(t, "GET", "/models")
+		if g1.StatusCode != http.StatusOK || !strings.Contains(string(g1.Body), "ent-keep") || strings.Contains(string(g1.Body), "hy4-preview-f") {
+			t.Fatalf("GET /models #1 unexpected body=%s", g1.Body)
+		}
+		if !waitFor(t, 3*time.Second, func() bool { return hits.Load() >= 1 }) {
+			t.Fatal("GET /models #1 expected to probe upstream once")
+		}
+		time.Sleep(150 * time.Millisecond)
+		hitsAfterFirst := hits.Load()
+
+		g2 := managementCall(t, "GET", "/models")
+		if g2.StatusCode != http.StatusOK || !strings.Contains(string(g2.Body), "ent-keep") {
+			t.Fatalf("GET /models #2 unexpected body=%s", g2.Body)
+		}
+		time.Sleep(150 * time.Millisecond)
+		if hits.Load() != hitsAfterFirst {
+			t.Fatalf("GET /models #2 within 30s partial-failure cooldown must not reprobe upstream: before=%d after=%d", hitsAfterFirst, hits.Load())
+		}
+	})
+
+	t.Run("all_upstream_500_keeps_cache_and_cools_down", func(t *testing.T) {
+		stateDir := t.TempDir()
+		host := installFakeHost(t)
+		setupTestPlugin(t, func(cfg *app.Config) { cfg.StateDir = stateDir })
+		host.addAccount("1", "cn-account", sampleCredentialJSON("cn", "cn1"))
+
+		var (
+			failing atomic.Bool
+			hits    atomic.Int32
+		)
+		host.setUpstream(func(method, url, body string) fakeUpstreamResponse {
+			if strings.Contains(url, "/v3/config") {
+				hits.Add(1)
+			}
+			if failing.Load() {
+				return fakeUpstreamResponse{Status: http.StatusInternalServerError, Body: `{"error":"all 500"}`}
+			}
+			if strings.Contains(url, "/v3/config") {
+				return fakeUpstreamResponse{
+					Status: http.StatusOK,
+					Body:   `{"code":0,"data":{"models":[{"id":"keep-glm","name":"Keep GLM"}]}}`,
+				}
+			}
+			return fakeUpstreamResponse{Status: http.StatusNotFound, Body: `{"code":404}`}
+		})
+
+		if resp := managementCall(t, "POST", "/models/refresh"); resp.StatusCode != http.StatusOK {
+			t.Fatalf("initial refresh = %d: %s", resp.StatusCode, resp.Body)
+		}
+
+		failing.Store(true)
+		hits.Store(0)
+		g1 := managementCall(t, "GET", "/models")
+		if g1.StatusCode != http.StatusOK || !strings.Contains(string(g1.Body), "keep-glm") {
+			t.Fatalf("GET /models #1 must keep cached keep-glm: %s", g1.Body)
+		}
+		if !waitFor(t, 3*time.Second, func() bool { return hits.Load() >= 1 }) {
+			t.Fatal("GET /models #1 expected to trigger one upstream probe")
+		}
+		time.Sleep(150 * time.Millisecond)
+		hitsAfterFirst := hits.Load()
+
+		g2 := managementCall(t, "GET", "/models")
+		if g2.StatusCode != http.StatusOK || !strings.Contains(string(g2.Body), "keep-glm") {
+			t.Fatalf("GET /models #2 must keep cached keep-glm: %s", g2.Body)
+		}
+		time.Sleep(150 * time.Millisecond)
+		if hits.Load() != hitsAfterFirst {
+			t.Fatalf("GET /models #2 within 30s failure cooldown must not reprobe upstream: before=%d after=%d", hitsAfterFirst, hits.Load())
+		}
+
+		// 手动刷新全失败时也必须保留旧缓存。
+		if resp := managementCall(t, "POST", "/models/refresh"); resp.StatusCode == http.StatusOK {
+			t.Fatalf("all-500 POST /models/refresh must return error, got 200: %s", resp.Body)
+		}
+		if regs := testApp.RegisteredModels("workbuddycn"); len(regs) != 1 || regs[0].ID != "keep-glm" {
+			t.Fatalf("cached keep-glm must survive failed manual refresh, got %+v", regs)
+		}
+	})
+}
+
+// TestWorkBuddyConcurrentRefreshPreservesNewerCatalogConsoleAndState 端到端锁定真实 WorkBuddy
+// 适配器 + Catalog + 控制台 GET /models + state.json + model.for_auth：
+// 先发起的旧刷新（返回 stale-model）晚于后发起的新刷新（返回 fresh-model）完成时，
+// WorkBuddy 展示快照、Catalog、GET /models、model.for_auth 及 state.json 均须保持 fresh-model。
+func TestWorkBuddyConcurrentRefreshPreservesNewerCatalogConsoleAndState(t *testing.T) {
+	stateDir := t.TempDir()
+	host := installFakeHost(t)
+	setupTestPlugin(t, func(cfg *app.Config) { cfg.StateDir = stateDir })
+	host.addAccount("1", "cn-account", sampleCredentialJSON("cn", "cn1"))
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	t.Cleanup(release)
+
+	var v3Calls atomic.Int32
+	host.setUpstream(func(method, url, body string) fakeUpstreamResponse {
+		if !strings.Contains(url, "/v3/config") {
+			return fakeUpstreamResponse{Status: http.StatusNotFound, Body: `{"code":404}`}
+		}
+		if v3Calls.Add(1) == 1 {
+			close(firstEntered)
+			select {
+			case <-releaseFirst:
+			case <-time.After(2 * time.Second):
+			}
+			return fakeUpstreamResponse{
+				Status: http.StatusOK,
+				Body:   `{"code":0,"data":{"models":[{"id":"stale-model","name":"Stale Model"}]}}`,
+			}
+		}
+		return fakeUpstreamResponse{
+			Status: http.StatusOK,
+			Body:   `{"code":0,"data":{"models":[{"id":"fresh-model","name":"Fresh Model"}]}}`,
+		}
+	})
+
+	done1 := make(chan int, 1)
+	go func() {
+		resp := managementCall(t, "POST", "/models/refresh")
+		done1 <- resp.StatusCode
+	}()
+
+	select {
+	case <-firstEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh #1 did not reach upstream /v3/config")
+	}
+
+	if resp2 := managementCall(t, "POST", "/models/refresh"); resp2.StatusCode != http.StatusOK {
+		t.Fatalf("refresh #2 status = %d: %s", resp2.StatusCode, resp2.Body)
+	}
+
+	release()
+	select {
+	case status1 := <-done1:
+		if status1 != http.StatusOK {
+			t.Fatalf("refresh #1 status = %d; want 200", status1)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh #1 did not complete after release")
+	}
+
+	// 验证 Catalog 与控制台展示、model.for_auth 及 state.json 均保持 fresh-model，绝不回退 stale-model。
+	if regs := testApp.RegisteredModels("workbuddycn"); len(regs) != 1 || regs[0].ID != "fresh-model" {
+		t.Fatalf("Catalog RegisteredModels regressed: %+v", regs)
+	}
+	rawForAuth := callMethod(t, pluginabi.MethodModelForAuth, pluginapi.AuthModelRequest{AuthID: "1"})
+	if !strings.Contains(string(rawForAuth), "fresh-model") || strings.Contains(string(rawForAuth), "stale-model") {
+		t.Fatalf("model.for_auth regressed to stale model: %s", string(rawForAuth))
+	}
+	got := managementCall(t, "GET", "/models")
+	if got.StatusCode != http.StatusOK || !strings.Contains(string(got.Body), "fresh-model") || strings.Contains(string(got.Body), "stale-model") {
+		t.Fatalf("GET /models regressed to stale model: status=%d body=%s", got.StatusCode, got.Body)
+	}
+	statePath := filepath.Join(stateDir, "state.json")
+	if !waitFor(t, 5*time.Second, func() bool {
+		raw, errRead := os.ReadFile(statePath)
+		return errRead == nil && strings.Contains(string(raw), "fresh-model")
+	}) {
+		t.Fatalf("state.json did not persist fresh-model within 5s: %s", statePath)
+	}
+	stateRaw, errState := os.ReadFile(statePath)
+	if errState != nil {
+		t.Fatalf("read state.json: %v", errState)
+	}
+	if !strings.Contains(string(stateRaw), "fresh-model") || strings.Contains(string(stateRaw), "stale-model") {
+		t.Fatalf("state.json regressed to stale model: %s", string(stateRaw))
 	}
 }
