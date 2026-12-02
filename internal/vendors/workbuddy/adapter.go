@@ -208,6 +208,7 @@ func (v *adapter) Execute(ctx context.Context, cred *core.Credential, req *core.
 	if errCooldown := v.checkCreditCooldown(account); errCooldown != nil {
 		return nil, errCooldown
 	}
+	v.rt.noteTrialUse(string(v.region), req.Model)
 	client := v.client(ctx)
 	result, errChat := client.Chat(ChatRequest{
 		Credential: native,
@@ -235,6 +236,7 @@ func (v *adapter) ExecuteStream(ctx context.Context, cred *core.Credential, req 
 	if errCooldown := v.checkCreditCooldown(account); errCooldown != nil {
 		return errCooldown
 	}
+	v.rt.noteTrialUse(string(v.region), req.Model)
 	client := v.client(ctx)
 	reader, errStream := client.ChatStream(ChatRequest{
 		Credential: native,
@@ -586,6 +588,20 @@ func (v *adapter) LoadModelCache(cached []core.CachedModel) {
 	v.rt.loadCachedModelsFromState(filtered)
 }
 
+// RefreshModels 实现 core.ModelRefresher：控制台「读取模型清单」时绕过
+// 本地目录缓存，直接向上游要一份最新目录，并整体替换缓存。
+//
+// 整体替换是关键：活动/试用模型到期后上游会把它们从目录里撤掉，只有用新
+// 清单覆盖旧清单，它们才会从控制台消失；合并式更新会让旧条目无限续命。
+func (v *adapter) RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	models, errModels := v.client(ctx).FetchModelsForce(v.region)
+	if errModels != nil {
+		return nil, errModels
+	}
+	v.rt.publishEffortTables(models)
+	return modelsToPluginAPI(models), nil
+}
+
 // ConsoleModels 返回控制台模型页需要的展示明细（含积分倍率）。
 func (v *adapter) ConsoleModels() []core.ConsoleModel {
 	cached := v.rt.cachedModels()[NormalizeRegion(string(v.region))]
@@ -731,11 +747,17 @@ type runtime struct {
 	// blockedModels 记录上游明确说「该后端无此模型」（11102）的模型，
 	// 键是 realm|model，值是观察到不可用的时刻；过期后自动放行。
 	blockedModels map[string]time.Time
+	// blockedLoaded 表示隔离表是否已从磁盘预热。
+	blockedLoaded bool
+	// trialModels 是当前目录里的试用模型（realm|model），决定隔离时长。
+	trialModels map[string]struct{}
+	// trial 记录试用模型的首次使用与隔离记录。
+	trial trialStore
 }
 
 func newRuntime(env core.Env) *runtime {
 	cfg := defaultRuntimeConfig()
-	rt := &runtime{env: env, modelCache: map[Region]modelCacheEntry{}}
+	rt := &runtime{env: env, modelCache: map[Region]modelCacheEntry{}, trialModels: map[string]struct{}{}}
 	rt.cfg.Store(&cfg)
 	rt.effort.Store(&effortState{Defaults: map[string]string{}, Supported: map[string][]string{}})
 	salt := ""

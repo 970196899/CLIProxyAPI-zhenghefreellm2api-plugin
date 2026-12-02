@@ -60,12 +60,10 @@
   document.getElementById("btnDisableModels").addEventListener("click", function () { toggleModels(true); });
   document.getElementById("btnEnableModels").addEventListener("click", function () { toggleModels(false); });
   document.getElementById("btnSelectAllModels").addEventListener("click", function () {
-    Array.prototype.forEach.call(document.querySelectorAll("#models input[type=checkbox][data-model-id]"),
-      function (box) { box.checked = true; });
+    setAllModelsSelected(true);
   });
   document.getElementById("btnSelectNoneModels").addEventListener("click", function () {
-    Array.prototype.forEach.call(document.querySelectorAll("#models input[type=checkbox][data-model-id]"),
-      function (box) { box.checked = false; });
+    setAllModelsSelected(false);
   });
 
 

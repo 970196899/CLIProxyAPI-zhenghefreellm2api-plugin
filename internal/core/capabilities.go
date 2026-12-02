@@ -51,6 +51,18 @@ type ModelsProvider interface {
 	ModelsForAuth(ctx context.Context, cred *Credential) ([]pluginapi.ModelInfo, error)
 }
 
+// ModelRefresher 由「模型清单带缓存」的供应商实现。
+//
+// StaticModels 允许命中供应商自己的缓存（WorkBuddy 1 小时、Trae 10 分钟），
+// 这对常规调用是对的，但控制台「读取模型清单」是用户显式要求「现在去上游拿
+// 一份」——继续返回缓存会让下架/到期的活动模型一直留在列表里。实现本接口
+// 的供应商必须绕过一切缓存打一次上游，并用结果整体替换缓存。
+//
+// 未实现时调用方回落到 StaticModels。
+type ModelRefresher interface {
+	RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, error)
+}
+
 // LoginProvider 由提供多步登录（设备码 / OAuth）的供应商实现。
 //
 // **实现它即表示支持登录**：控制台据此显示「添加账号」入口。
