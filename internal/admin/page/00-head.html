@@ -441,13 +441,14 @@ details > summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
   /* 右缘渐隐：告诉用户右边还有渠道可滑。滚到底由 syncVendorTabHint() 撤掉 .more。 */
   .vendor-tabs.more { mask-image: linear-gradient(to right, #000 calc(100% - 26px), transparent);
                       -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 26px), transparent); }
-  /* 提示横幅在手机上改成居中浮层：手机浏览器自带的悬浮工具条 / 地址栏会压住
-     顶部 sticky 的横幅，点了「读取模型清单」「一键任务」之后等于没有任何反馈。
-     固定到视口中部，任何浏览器 UI 都挡不住；最长 46vh，超出内部滚动。 */
+  /* 提示横幅在手机上贴底：顶部 sticky 会被浏览器自带的地址栏 / 悬浮工具条压住，
+     但固定到视口中部会挡住正在看的表格，操作完还得等它消失。底部浮层两者都避开，
+     再留出 iOS 的 home indicator 安全区；最长 40vh，超出内部滚动。 */
   .banner.show {
-    position: fixed; top: 50%; left: 12px; right: 12px; margin: 0;
-    transform: translateY(-50%); z-index: 70;
-    box-shadow: var(--shadow-pop); max-height: 46vh;
+    position: fixed; top: auto; left: 12px; right: 12px; margin: 0;
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    transform: none; z-index: 70;
+    box-shadow: var(--shadow-pop); max-height: 40vh;
   }
 }
 
