@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,20 +12,23 @@ import (
 
 // refreshingVendor 同时实现 StaticModels 与 ModelRefresher，用来验证
 // 「强制刷新走 RefreshModels、常规探测走 StaticModels」这条分流。
+//
+// 计数用 atomic：探测在后台 goroutine 里跑（EnsureModels），测试在主 goroutine
+// 读计数，普通 int 会被 -race 判成数据竞争（CI 的 race 门禁会挂）。
 type refreshingVendor struct {
 	fakeVendor
 	models       []pluginapi.ModelInfo
-	staticCalls  int
-	refreshCalls int
+	staticCalls  atomic.Int32
+	refreshCalls atomic.Int32
 }
 
 func (v *refreshingVendor) StaticModels(context.Context) ([]pluginapi.ModelInfo, error) {
-	v.staticCalls++
+	v.staticCalls.Add(1)
 	return v.models, nil
 }
 
 func (v *refreshingVendor) RefreshModels(context.Context) ([]pluginapi.ModelInfo, error) {
-	v.refreshCalls++
+	v.refreshCalls.Add(1)
 	return v.models, nil
 }
 
@@ -38,15 +42,15 @@ func TestProbeModelsForcePrefersRefresher(t *testing.T) {
 	if _, err := catalog.probeModels(context.Background(), vendor, false); err != nil {
 		t.Fatal(err)
 	}
-	if vendor.staticCalls != 1 || vendor.refreshCalls != 0 {
-		t.Fatalf("非强制探测应走 StaticModels：static=%d refresh=%d", vendor.staticCalls, vendor.refreshCalls)
+	if vendor.staticCalls.Load() != 1 || vendor.refreshCalls.Load() != 0 {
+		t.Fatalf("非强制探测应走 StaticModels：static=%d refresh=%d", vendor.staticCalls.Load(), vendor.refreshCalls.Load())
 	}
 
 	if _, err := catalog.probeModels(context.Background(), vendor, true); err != nil {
 		t.Fatal(err)
 	}
-	if vendor.refreshCalls != 1 {
-		t.Fatalf("强制探测应走 RefreshModels：static=%d refresh=%d", vendor.staticCalls, vendor.refreshCalls)
+	if vendor.refreshCalls.Load() != 1 {
+		t.Fatalf("强制探测应走 RefreshModels：static=%d refresh=%d", vendor.staticCalls.Load(), vendor.refreshCalls.Load())
 	}
 }
 
@@ -67,21 +71,21 @@ func TestEnsureModelsRefreshesStaleCache(t *testing.T) {
 
 	catalog.EnsureModels(vendor)
 	deadline := time.Now().Add(2 * time.Second)
-	for vendor.refreshCalls == 0 && time.Now().Before(deadline) {
+	for vendor.refreshCalls.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if vendor.refreshCalls == 0 {
+	if vendor.refreshCalls.Load() == 0 {
 		t.Fatal("缓存过期后 EnsureModels 应触发 RefreshModels")
 	}
 
 	// 保鲜期为 0：再次打开页面应再次探测。
-	before := vendor.refreshCalls
+	before := vendor.refreshCalls.Load()
 	catalog.EnsureModels(vendor)
 	deadline = time.Now().Add(2 * time.Second)
-	for vendor.refreshCalls == before && time.Now().Before(deadline) {
+	for vendor.refreshCalls.Load() == before && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if vendor.refreshCalls == before {
-		t.Fatalf("保鲜期为 0 时应每次重新探测：before=%d after=%d", before, vendor.refreshCalls)
+	if vendor.refreshCalls.Load() == before {
+		t.Fatalf("保鲜期为 0 时应每次重新探测：before=%d after=%d", before, vendor.refreshCalls.Load())
 	}
 }
