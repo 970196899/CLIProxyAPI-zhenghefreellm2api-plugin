@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
+	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 	"freetier2api-plugin/internal/logger"
@@ -94,10 +95,13 @@ func (v *adapter) Match(fileName, provider string, raw map[string]any) bool {
 func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
 	models, errModels := FetchModels(ctx, v.baseURL)
 	if errModels != nil {
-		// 探测失败退回内置兜底清单：没有模型注册比注册一份可能过时的
-		// 清单更糟（客户端会看不到任何模型）。
-		logger.Debug("cline：拉取模型列表失败，改用内置清单：%v", errModels)
-		models = bundledModels()
+		// 探测失败退回上次成功落盘的快照；凭证失效/限权这类确定结论必须
+		// 原样返回空清单，让宿主淘汰坏凭证。没有快照也返回空，不编造模型。
+		logger.Debug("cline：拉取模型列表失败：%v", errModels)
+		models = nil
+		if !core.IsDefinitiveFailure(errModels) {
+			catalog.Load(catalogVendor, &models)
+		}
 	}
 	return v.modelsToPluginAPI(models), nil
 }

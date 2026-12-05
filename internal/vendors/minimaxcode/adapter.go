@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
+	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 )
 
@@ -111,7 +112,13 @@ func (v *adapter) ModelsForAuth(ctx context.Context, cred *core.Credential) ([]p
 	if errNative != nil {
 		return static, nil
 	}
-	return mergeWorkspaceModels(static, v.workspace.models(ctx, native, v.baseURL)), nil
+	workspace := v.workspace.models(ctx, native, v.baseURL)
+	merged := mergeWorkspaceModels(static, workspace)
+	if len(workspace) > 0 {
+		// 成功合并的一轮落盘：下一轮上游抖动时用它代替内置清单兜底。
+		catalog.Save(catalogVendor, modelsFromInfo(merged))
+	}
+	return merged, nil
 }
 
 // StaticModels 返回本区域的模型清单。
