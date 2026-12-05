@@ -172,6 +172,7 @@ package main / cgo        C ABI 入口（main.go / cgo.go）
        │    ├─ errors.go            [必备] 上游错误分类与可重试判定
        │    ├─ login.go             [必备] AuthMode + 登录流程 + 续期（只能有一个）
        │    ├─ tasks.go             [可选] 额度/签到/套餐领取/任务/每日奖励/账号资料
+       │    ├─ trials.go            [可选] 试用模型到期裁剪（首次使用起算，本地落盘）
        │    ├─ *_test.go            [按需] 与源码同目录；实况测试用 *_live_test.go
        │    └─ assets/              [按需] go:embed 的内嵌资源
        └─ internal/core            供应商无关契约（Vendor、能力接口、注册表、凭证、错误分类）

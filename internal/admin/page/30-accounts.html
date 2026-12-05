@@ -96,6 +96,9 @@
     checkbox.type = "checkbox";
     checkbox.checked = !!selectedAccounts[key];
     checkbox.setAttribute("data-account-id", key);
+    // 表格勾选框没有 <label> 可挂，屏幕阅读器只会念「复选框」。用账号名做
+    // 可访问名称，读屏时才分得清勾的是哪一个。
+    checkbox.setAttribute("aria-label", accountDisplay(account) || t("选择账号"));
     checkbox.addEventListener("change", function () {
       if (checkbox.checked) selectedAccounts[key] = true;
       else delete selectedAccounts[key];
@@ -207,16 +210,18 @@
   // renderVendorTabs 渲染「全部 / 各渠道」页签，带账号数。
   function renderVendorTabs(host, accounts) {
     host.textContent = "";
-    // 一两个账号时页签只是噪音，不如把纵向空间留给表格。
-    if (accounts.length < 3) { host.hidden = true; return; }
-    host.hidden = false;
     var counts = {};
     accounts.forEach(function (account) {
       var key = vendorTabKey(account);
       counts[key] = (counts[key] || 0) + 1;
     });
-    // 当前渠道的账号被删光了：回落到「全部」，否则会停在空白页。
-    if (activeVendor && !counts[activeVendor]) activeVendor = "";
+    // 当前渠道的账号被删光了、或账号总数掉到页签隐藏的阈值以下：回落到「全部」。
+    // 页签一旦藏起来就没有「全部」可点，若还留着 activeVendor，表格会一直停在
+    // 某个渠道的子集上：用户既看不出被筛过，也没有任何控件能退回去。
+    if (activeVendor && (!counts[activeVendor] || accounts.length < 3)) activeVendor = "";
+    // 一两个账号时页签只是噪音，不如把纵向空间留给表格。
+    if (accounts.length < 3) { host.hidden = true; return; }
+    host.hidden = false;
     var tabs = [{ key: "", label: t("全部"), count: accounts.length }];
     accounts.forEach(function (account) {
       var key = vendorTabKey(account);
@@ -228,7 +233,7 @@
       var btn = el("button", null, "vtab" + (tab.key === activeVendor ? " on" : ""));
       btn.type = "button";
       btn.setAttribute("aria-pressed", tab.key === activeVendor ? "true" : "false");
-      btn.setAttribute("aria-label", tab.label + "，" + tab.count + t(" 个账号"));
+      btn.setAttribute("aria-label", tab.label + t("，") + tab.count + t(" 个账号"));
       btn.appendChild(document.createTextNode(tab.label));
       btn.appendChild(el("span", String(tab.count), "n"));
       btn.addEventListener("click", function () {
@@ -259,7 +264,7 @@
       return accountMatchesFilter(account, filter);
     });
     setText("accountCount", accounts.length
-      ? "（" + ((filter || activeVendor) ? visible.length + " / " + accounts.length : accounts.length) + t(" 个）")
+      ? t("（") + ((filter || activeVendor) ? visible.length + " / " + accounts.length : accounts.length) + t(" 个）")
       : "");
     if (!accounts.length) {
       syncAccountSelection();

@@ -438,6 +438,9 @@ details > summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
                  scrollbar-width: none; -webkit-overflow-scrolling: touch; }
   .vendor-tabs::-webkit-scrollbar { display: none; }
   .vendor-tabs > .vtab { flex: 0 0 auto; }
+  /* 右缘渐隐：告诉用户右边还有渠道可滑。滚到底由 syncVendorTabHint() 撤掉 .more。 */
+  .vendor-tabs.more { mask-image: linear-gradient(to right, #000 calc(100% - 26px), transparent);
+                      -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 26px), transparent); }
   /* 提示横幅在手机上改成居中浮层：手机浏览器自带的悬浮工具条 / 地址栏会压住
      顶部 sticky 的横幅，点了「读取模型清单」「一键任务」之后等于没有任何反馈。
      固定到视口中部，任何浏览器 UI 都挡不住；最长 46vh，超出内部滚动。 */
