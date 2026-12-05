@@ -1,24 +1,51 @@
 <script>
 (function () {
   "use strict";
-  // 语言默认跟随 CPA 面板：CPA 把用户选的界面语言存在 localStorage 的
-  // cli-proxy-language 里（zh-CN / zh-TW / en / ru / vi / ko / tr），没选过就
-  // 按浏览器语言。本插件只有中英两套文案，非中文一律落到英文。
-  // 选择器写的 freetier-console-language 是显式覆盖；选「跟随 CPA」会删掉它。
-  function cpaLanguage() {
-    var value = "";
-    try { value = String(localStorage.getItem("cli-proxy-language") || ""); } catch (e) {}
+  // 语言只跟随 CPA 面板，不提供本页开关。
+  //
+  // CPA 把界面语言存在自己的 i18n 状态里，切换时会写 <html lang>（实测
+  // management.html 里 documentElement.lang=t）。面板把插件页放在同源 iframe
+  // 里加载，所以直接读父文档的 lang 就是面板当前语言——localStorage 里那个
+  // cli-proxy-language 只有读没有写，靠它拿不到用户的选择。
+  // 顶层打开（没有父文档）时退到 localStorage / 浏览器语言。
+  // 插件只有中英两套文案，非中文一律落到英文。
+  function parentLanguage() {
+    try {
+      var parent = window.parent;
+      if (!parent || parent === window) return "";
+      var doc = parent.document;
+      if (!doc || !doc.documentElement) return "";
+      return String(doc.documentElement.lang || "");
+    } catch (e) {
+      return "";
+    }
+  }
+  function storedLanguage() {
+    try {
+      var direct = localStorage.getItem("cli-proxy-language");
+      if (direct) return String(direct);
+    } catch (e) {}
+    var tag = /^(zh|en|ru|vi|ko|tr)([-_]|$)/i;
+    try {
+      for (var i = 0; i < localStorage.length; i++) {
+        var key = localStorage.key(i);
+        if (!key || !/lang|locale|i18n/i.test(key)) continue;
+        var value = localStorage.getItem(key) || "";
+        if (tag.test(value.trim())) return value.trim();
+        var match = /"language"\s*:\s*"([a-zA-Z-]{2,8})"/.exec(value);
+        if (match) return match[1];
+      }
+    } catch (e) {}
+    return "";
+  }
+  function detectLanguage() {
+    var value = parentLanguage() || storedLanguage();
     if (!value) {
       try { value = (navigator.languages && navigator.languages[0]) || navigator.language || ""; } catch (e) {}
     }
-    return String(value).toLowerCase();
-  }
-  function detectLanguage() {
-    var choice = "";
-    try { choice = String(localStorage.getItem("freetier-console-language") || ""); } catch (e) {}
-    if (!choice || choice === "auto") choice = cpaLanguage();
-    if (!choice) return "zh-CN";
-    return choice.indexOf("zh") === 0 ? "zh-CN" : "en";
+    value = String(value).toLowerCase();
+    if (!value) return "zh-CN";
+    return value.indexOf("zh") === 0 ? "zh-CN" : "en";
   }
   var language = detectLanguage();
   var translations = {
@@ -45,40 +72,25 @@
     "全部": "All", "（": "(", "）": ")", "，": ", ", "该渠道下没有匹配的账号。": "No accounts in this provider match.", "选择账号": "Select account", "选择模型": "Select model",
   };
   function t(text) { return language === "en" && Object.prototype.hasOwnProperty.call(translations, text) ? translations[text] : text; }
-  var languageSelect = document.getElementById("language");
-  try {
-    languageSelect.value = localStorage.getItem("freetier-console-language") || "auto";
-  } catch (e) {
-    languageSelect.value = "auto";
-  }
-  languageSelect.addEventListener("change", function () {
-    try {
-      if (this.value === "auto") localStorage.removeItem("freetier-console-language");
-      else localStorage.setItem("freetier-console-language", this.value);
-    } catch (e) {
-      this.value = "auto";
-      return;
-    }
-    location.reload();
-  });
-  // CPA 面板里改了语言：同一份 localStorage，另一个标签页会收到 storage 事件。
-  // 有显式覆盖时不跟着动。
-  window.addEventListener("storage", function (event) {
-    if (event.key !== "cli-proxy-language") return;
-    try { if (localStorage.getItem("freetier-console-language")) return; } catch (e) {}
-    location.reload();
-  });
   if (language === "en") {
     document.documentElement.lang = "en";
     var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     while (walker.nextNode()) {
       var node = walker.currentNode;
-      if (node.parentElement.tagName === "SCRIPT" || node.parentElement.closest("#language")) continue;
+      if (!node.parentElement || node.parentElement.tagName === "SCRIPT") continue;
       node.nodeValue = node.nodeValue.replace(/\S(?:[\s\S]*\S)?/, function (text) { return t(text); });
     }
     document.querySelectorAll("[placeholder], [title]").forEach(function (node) {
       ["placeholder", "title"].forEach(function (attr) { if (node.hasAttribute(attr)) node.setAttribute(attr, t(node.getAttribute(attr))); });
     });
+  }
+  // 面板里换了语言，父文档的 <html lang> 会变；本页轮询跟随并整页刷新。
+  // 只在 iframe 里做，顶层打开没有可跟随的对象。
+  if (window.parent && window.parent !== window) {
+    var followedLanguage = language;
+    setInterval(function () {
+      if (detectLanguage() !== followedLanguage) location.reload();
+    }, 2000);
   }
   var BASE = "__BASE__";
   // MGMT 是**本插件**的管理接口前缀。
