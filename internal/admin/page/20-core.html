@@ -22,6 +22,9 @@
   }
   function storedLanguage() {
     try {
+      // 旧版本把本页的选择存在这个键里，现在没有开关了，顺手清掉，
+      // 免得被下面的扫描当成面板语言。
+      localStorage.removeItem("freetier-console-language");
       var direct = localStorage.getItem("cli-proxy-language");
       if (direct) return String(direct);
     } catch (e) {}
@@ -29,7 +32,8 @@
     try {
       for (var i = 0; i < localStorage.length; i++) {
         var key = localStorage.key(i);
-        if (!key || !/lang|locale|i18n/i.test(key)) continue;
+        if (!key || key.indexOf("freetier") === 0) continue;
+        if (!/lang|locale|i18n/i.test(key)) continue;
         var value = localStorage.getItem(key) || "";
         if (tag.test(value.trim())) return value.trim();
         var match = /"language"\s*:\s*"([a-zA-Z-]{2,8})"/.exec(value);
