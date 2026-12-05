@@ -1,8 +1,26 @@
 <script>
 (function () {
   "use strict";
-  var language = "zh-CN";
-  try { if (localStorage.getItem("freetier-console-language") === "en") language = "en"; } catch (e) {}
+  // 语言默认跟随 CPA 面板：CPA 把用户选的界面语言存在 localStorage 的
+  // cli-proxy-language 里（zh-CN / zh-TW / en / ru / vi / ko / tr），没选过就
+  // 按浏览器语言。本插件只有中英两套文案，非中文一律落到英文。
+  // 选择器写的 freetier-console-language 是显式覆盖；选「跟随 CPA」会删掉它。
+  function cpaLanguage() {
+    var value = "";
+    try { value = String(localStorage.getItem("cli-proxy-language") || ""); } catch (e) {}
+    if (!value) {
+      try { value = (navigator.languages && navigator.languages[0]) || navigator.language || ""; } catch (e) {}
+    }
+    return String(value).toLowerCase();
+  }
+  function detectLanguage() {
+    var choice = "";
+    try { choice = String(localStorage.getItem("freetier-console-language") || ""); } catch (e) {}
+    if (!choice || choice === "auto") choice = cpaLanguage();
+    if (!choice) return "zh-CN";
+    return choice.indexOf("zh") === 0 ? "zh-CN" : "en";
+  }
+  var language = detectLanguage();
   var translations = {
     "WorkBuddy / Qoder 账号、额度、模型与任务管理 · 本地零凭证存储": "WorkBuddy / Qoder accounts, quotas, models and tasks · No local credential storage",
     "管理密钥": "Management key", "填入 CPA 管理密钥（remote-management.secret-key）": "Enter CPA management key (remote-management.secret-key)",
@@ -28,9 +46,26 @@
   };
   function t(text) { return language === "en" && Object.prototype.hasOwnProperty.call(translations, text) ? translations[text] : text; }
   var languageSelect = document.getElementById("language");
-  languageSelect.value = language;
+  try {
+    languageSelect.value = localStorage.getItem("freetier-console-language") || "auto";
+  } catch (e) {
+    languageSelect.value = "auto";
+  }
   languageSelect.addEventListener("change", function () {
-    try { localStorage.setItem("freetier-console-language", this.value); } catch (e) { this.value = language; return; }
+    try {
+      if (this.value === "auto") localStorage.removeItem("freetier-console-language");
+      else localStorage.setItem("freetier-console-language", this.value);
+    } catch (e) {
+      this.value = "auto";
+      return;
+    }
+    location.reload();
+  });
+  // CPA 面板里改了语言：同一份 localStorage，另一个标签页会收到 storage 事件。
+  // 有显式覆盖时不跟着动。
+  window.addEventListener("storage", function (event) {
+    if (event.key !== "cli-proxy-language") return;
+    try { if (localStorage.getItem("freetier-console-language")) return; } catch (e) {}
     location.reload();
   });
   if (language === "en") {
