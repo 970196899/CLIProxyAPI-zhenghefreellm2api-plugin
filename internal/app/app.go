@@ -93,7 +93,9 @@ func New(opts Options) (*App, error) {
 	} else {
 		a.host = &hostBridge{app: a}
 	}
-	env := core.Env{Host: a.host, Registry: a.registry, Logins: a.logins}
+	env := core.Env{Host: a.host, Registry: a.registry, Logins: a.logins,
+		ConfigStateDir: func() string { return a.Config().StateDir },
+	}
 	for _, factory := range opts.Factories {
 		if factory.Instances == nil {
 			continue

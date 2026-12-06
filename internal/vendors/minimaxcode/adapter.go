@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
+	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 )
 
@@ -103,19 +104,25 @@ func (v *adapter) Match(fileName, provider string, raw map[string]any) bool {
 // 拉取失败时只用内置目录：宁可给旧 ID 也不给空清单（空清单会让宿主
 // 淘汰凭证，而旧 ID 至多在对话时报错）。
 func (v *adapter) ModelsForAuth(ctx context.Context, cred *core.Credential) ([]pluginapi.ModelInfo, error) {
-	static, errStatic := v.StaticModels(ctx)
-	if errStatic != nil {
-		return nil, errStatic
-	}
+	ctx = catalog.WithStore(ctx, catalog.ForStateDir(v.Env.ResolvedStateDir()))
+	previous := staticModels(catalog.FromContext(ctx))
+	static := modelsToPluginAPI(previous)
 	native, errNative := v.Native(cred)
 	if errNative != nil {
 		return static, nil
 	}
-	return mergeWorkspaceModels(static, v.workspace.models(ctx, native, v.baseURL)), nil
+	workspace := v.workspace.models(ctx, native, v.baseURL)
+	merged := mergeWorkspaceModels(static, workspace)
+	if len(workspace) > 0 {
+		// 成功合并的一轮落盘：下一轮上游抖动时用它代替内置清单兜底。
+		catalog.FromContext(ctx).Save(catalogVendor, modelsFromInfo(merged, previous, workspace))
+	}
+	return merged, nil
 }
 
 // StaticModels 返回本区域的模型清单。
 func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	ctx = catalog.WithStore(ctx, catalog.ForStateDir(v.Env.ResolvedStateDir()))
 	models, errModels := FetchModels(ctx, v.region)
 	if errModels != nil {
 		return nil, errModels
@@ -145,6 +152,7 @@ func modelsToPluginAPI(models []Model) []pluginapi.ModelInfo {
 
 // Execute 执行一次非流式对话。
 func (v *adapter) Execute(ctx context.Context, cred *core.Credential, req *core.ExecuteRequest) (*pluginapi.ExecutorResponse, error) {
+	ctx = catalog.WithStore(ctx, catalog.ForStateDir(v.Env.ResolvedStateDir()))
 	native, errNative := v.Native(cred)
 	if errNative != nil {
 		return nil, errNative
@@ -161,6 +169,7 @@ func (v *adapter) Execute(ctx context.Context, cred *core.Credential, req *core.
 
 // ExecuteStream 执行一次流式对话。
 func (v *adapter) ExecuteStream(ctx context.Context, cred *core.Credential, req *core.ExecuteRequest, sink core.StreamSink) error {
+	ctx = catalog.WithStore(ctx, catalog.ForStateDir(v.Env.ResolvedStateDir()))
 	native, errNative := v.Native(cred)
 	if errNative != nil {
 		return errNative

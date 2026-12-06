@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 	"freetier2api-plugin/internal/logger"
@@ -522,7 +523,7 @@ func doMessageRequest(ctx context.Context, cred *Credential, req *core.ExecuteRe
 	if modelID == "" {
 		modelID = cp.Model
 	}
-	modelCfg, _ := findModel(modelID)
+	modelCfg, _ := findModel(catalog.FromContext(ctx), modelID)
 	// 工作区解析：上游会改名/下线模型（内置目录是编译期固化的），
 	// 以账号工作区 /config 列出的 model_id 为准，未命中回落内置值。
 	if upstreamID, wsVariant, ok := resolveWorkspaceModel(ctx, workspace, cred, baseURLOverride, modelID, modelCfg); ok {

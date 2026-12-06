@@ -4,6 +4,7 @@ package admin
 // 页面与断言同包，改动页面时改造这里，不要再散落到插件根层测试。
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // unwrapRe 匹配「再剥一层信封」的写法：.result 后面不接 s（区分合法的 .results）。
@@ -954,19 +956,131 @@ func TestPageBytesCached(t *testing.T) {
 	}
 }
 
-// TestConsoleTranslationsCoverLocalStrings 锁住语言切换控件、空账号提示及
-// 本地新增可见文案的中英文词典映射。
-//
-// 回归背景：合并上游多语言控制台时，10-body.html 冲突若误删 #language 下拉框
-// 会导致 20-core.html 顶层 IIFE 抛 TypeError 瘫痪；20-core.html 词典若保留旧的
-// FreeTier 2API 键名或漏掉本地 WorkBuddy 的「浮动倍率」，英文模式下会回落中文。
+// TestConsolePageLanguageFollowsParent 防止旧覆盖键和插件列偏好抢占父面板语言。
+func TestConsolePageLanguageFollowsParent(t *testing.T) {
+	page := Page("/plugins/zhenghefreellm")
+	for _, removed := range []string{`id="language"`, `getElementById("language")`, `setItem("freetier-console-language"`} {
+		if strings.Contains(page, removed) {
+			t.Errorf("console still exposes the removed language override: %s", removed)
+		}
+	}
+	start, end := strings.Index(page, `"use strict";`), strings.Index(page, "  var translations =")
+	if start < 0 || end <= start {
+		t.Fatal("language initialization block not found")
+	}
+	script := page[start:end]
+	timer := regexp.MustCompile(`(?s)if \(window.parent && window.parent !== window\) \{\s*var followedLanguage = language;\s*setInterval\(function \(\) \{.*?\}, 2000\);\s*\}`).FindString(page)
+	if timer == "" {
+		t.Error("parent language follow timer not found")
+	}
+	harness := `
+const assert = require("assert");
+const vm = require("vm");
+const init = %s;
+const timer = %s;
+function run(parentLang, browser, unavailable, blockedStorage) {
+  const values = {"cli-proxy-language":"zh", "freetier-console-language":"zh", "cli-proxy-auth":"auth-bytes", "freetier-model-optional-columns":"columns-bytes", "freetier-demo-lang":"zh", "panel_locale":"en"};
+  if (parentLang === "") delete values["cli-proxy-language"];
+  const reads = [], removals = [], timers = [];
+  const localStorage = {
+    get length() { return Object.keys(values).length; },
+    key(i) { return Object.keys(values)[i]; },
+    getItem(k) { reads.push(k); return values[k] || null; },
+    removeItem(k) { removals.push(k); delete values[k]; }
+  };
+  const window = {};
+  const parent = {document:{documentElement:{lang:parentLang}}};
+  if (unavailable) Object.defineProperty(parent, "document", {get() { throw Error("cross origin"); }});
+  window.parent = parentLang === null ? window : parent;
+  let reloads = 0;
+  const sandbox = {window, navigator:{languages:browser ? [browser] : [], language:browser}, location:{reload(){reloads++;}}, setInterval(fn, ms){assert.equal(ms,2000);timers.push(fn);}};
+  Object.defineProperty(sandbox, "localStorage", {get(){if(blockedStorage) throw Error("storage blocked");return localStorage;}});
+  vm.createContext(sandbox);
+  vm.runInContext(init, sandbox, {timeout:1000});
+  if (!blockedStorage) {
+    assert.equal(values["freetier-console-language"], undefined, "obsolete override must be removed");
+    assert.equal(values["cli-proxy-auth"], "auth-bytes");
+    assert.equal(values["freetier-model-optional-columns"], "columns-bytes");
+    assert.equal(removals.length, 1, "initialization cleanup must happen once");
+  }
+  return {sandbox,parent,reads,removals,timers, reloads:()=>reloads};
+}
+assert.equal(run("en-GB","zh-CN").sandbox.language,"en");
+assert.equal(run("zh-TW","en-US").sandbox.language,"zh-CN");
+assert.equal(run("zh","en-US",true).sandbox.language,"en");
+assert.equal(run(null,"",false,true).sandbox.language,"zh-CN");
+const empty = run("","zh-CN");
+assert.equal(empty.sandbox.language,"en");
+assert(!empty.reads.includes("freetier-demo-lang"));
+assert(!empty.reads.includes("freetier-model-optional-columns"));
+const follow = run("zh-CN","en-US");
+vm.runInContext(timer,follow.sandbox,{timeout:1000});
+assert.equal(follow.timers.length,1);
+follow.timers[0](); assert.equal(follow.reloads(),0);
+follow.parent.document.documentElement.lang="en";
+follow.timers[0](); assert.equal(follow.reloads(),1);
+assert.equal(follow.removals.length,1);
+`
+	initJSON, _ := json.Marshal(script)
+	timerJSON, _ := json.Marshal(timer)
+	runConsoleBehavior(t, fmt.Sprintf(harness, initJSON, timerJSON))
+}
+
+// TestConsoleChannelFallbackAndBottomBanner 防止隐藏渠道页签后仍偷偷筛掉账号。
+func TestConsoleChannelFallbackAndBottomBanner(t *testing.T) {
+	page := Page("/plugins/zhenghefreellm")
+	for _, marker := range []string{`top: auto`, `bottom: calc(12px + env(safe-area-inset-bottom, 0px))`, `transform: none`, `t("（")`, `"（": "("`} {
+		if !strings.Contains(page, marker) {
+			t.Errorf("console missing mobile/translated count behavior: %s", marker)
+		}
+	}
+	if !regexp.MustCompile(`(?s)@media \(max-width: 640px\).*?\.banner.show \{\s*position: fixed`).MatchString(page) || !strings.Contains(page, "position: sticky") {
+		t.Error("mobile fixed feedback and desktop sticky feedback must both exist")
+	}
+	start, end := strings.Index(page, "  function vendorTabKey("), strings.Index(page, "  function renderAccounts(")
+	if start < 0 || end <= start {
+		t.Fatal("vendor tab script block not found")
+	}
+	scriptJSON, _ := json.Marshal(page[start:end])
+	runConsoleBehavior(t, fmt.Sprintf(`
+const assert = require("assert"), vm = require("vm");
+function node(){return {hidden:false,children:[],setAttribute(){},appendChild(n){this.children.push(n);},addEventListener(){}};}
+const sandbox={activeVendor:"a|", t:s=>s, vendorLabel:s=>s, el:node, document:{createTextNode:s=>s}, syncVendorTabHint(){}, requestAnimationFrame:fn=>fn()};
+vm.createContext(sandbox); vm.runInContext(%s,sandbox,{timeout:1000});
+const accounts=[{vendor_id:"a"},{vendor_id:"b"},{vendor_id:"b"}];
+const host=node();
+sandbox.renderVendorTabs(host,accounts); assert.equal(host.hidden,false);
+sandbox.renderVendorTabs(host,accounts.slice(0,2));
+assert.equal(sandbox.activeVendor,"","hidden tabs must clear the active provider filter");assert.equal(host.hidden,true);
+sandbox.activeVendor="missing|";sandbox.renderVendorTabs(host,accounts);assert.equal(sandbox.activeVendor,"");
+`, scriptJSON))
+}
+
+func runConsoleBehavior(t *testing.T, script string) {
+	t.Helper()
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatal("node is required for console behavior verification")
+	}
+	path := filepath.Join(t.TempDir(), "console-behavior.js")
+	if err := os.WriteFile(path, []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if output, err := exec.CommandContext(ctx, node, path).CombinedOutput(); err != nil {
+		t.Fatalf("console behavior failed: %v\n%s", err, output)
+	}
+}
+
+// TestConsoleTranslationsCoverLocalStrings 锁住空账号提示及本地词典映射。
+// 控制台语言跟随父面板；本地品牌与 WorkBuddy「浮动倍率」不得被上游词典覆盖。
 // 注：基础月度套餐 / 活动与签到奖励 / 资源包明细 暂为未来面板渲染预留词条。
 func TestConsoleTranslationsCoverLocalStrings(t *testing.T) {
 	page := Page("/plugins/zhenghefreellm")
 
 	for _, want := range []string{
 		`<h1>Zhenghe FreeLLM 2API</h1>`,
-		`<select id="language"`,
 		`"没有账号。请在 CPA 面板的「添加认证」里选择 Zhenghe FreeLLM 2API，或在控制台页发起登录。": "No accounts. Add a Zhenghe FreeLLM 2API authentication in the CPA panel or sign in here."`,
 		`"浮动倍率": "Floating"`,
 		`"基础月度套餐": "Base monthly plan"`,
@@ -974,7 +1088,7 @@ func TestConsoleTranslationsCoverLocalStrings(t *testing.T) {
 		`"资源包明细": "Resource packages"`,
 		`"← 左右滑动查看完整表格 →": "← Scroll horizontally to view full table →"`,
 		`"全部": "All"`,
-		`"该渠道下没有匹配的账号。": "No matching accounts under this provider."`,
+		`"该渠道下没有匹配的账号。": "No accounts in this provider match."`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("console page missing expected translation/header entry: %s", want)

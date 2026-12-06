@@ -147,8 +147,8 @@ func IsAuthExpired(err error) bool {
 //     自己好转，必须如实报错——否则界面会把「额度已经没了」显示成上次的
 //     正常读数，用户照着旧数字去用，撞墙才发现。
 //
-// 非 Failure（网络层错误、上下文取消）一律按瞬时处理：调用方无从判断账号
-// 状态，保留上次读数并标注非实时是可接受的。
+// 宿主桥折叠成 RPC 文本的 HTTP 错误按既有传输分类还原；其它网络层错误、
+// 上下文取消仍按瞬时处理。
 func IsDefinitiveFailure(err error) bool {
 	if err == nil {
 		return false
@@ -164,7 +164,14 @@ func IsDefinitiveFailure(err error) bool {
 	}
 	var failure *Failure
 	if !errors.As(err, &failure) {
-		return false
+		failure = classifyTransportError(err)
+		if failure == nil {
+			return false
+		}
+		// RPC 已明确给出拒绝访问，不能把它当作未知传输故障回退。
+		if failure.Status == http.StatusForbidden {
+			return true
+		}
 	}
 	switch failure.Kind {
 	case FailureKindHardCredit, FailureKindQuota,

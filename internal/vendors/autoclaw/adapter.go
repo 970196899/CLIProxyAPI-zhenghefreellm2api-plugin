@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
+	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 	"freetier2api-plugin/internal/logger"
@@ -143,6 +144,7 @@ func (v *adapter) Match(fileName, provider string, raw map[string]any) bool {
 //
 // 探测需要一把有效凭证；借不到就返回错误（不编清单）。
 func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	ctx = catalog.WithStore(ctx, catalog.ForStateDir(v.Env.ResolvedStateDir()))
 	token := v.probeToken()
 	if token == "" {
 		return nil, fmt.Errorf("no autoclaw credential available for model probe")
@@ -159,6 +161,7 @@ func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, erro
 // 用**该凭证自己的 token** 去探测：token 失效时该账号自然拿不到模型，
 // 宿主据此把它从选号里淘汰。
 func (v *adapter) ModelsForAuth(ctx context.Context, cred *core.Credential) ([]pluginapi.ModelInfo, error) {
+	ctx = catalog.WithStore(ctx, catalog.ForStateDir(v.Env.ResolvedStateDir()))
 	native, errNative := v.Native(cred)
 	if errNative != nil {
 		return nil, errNative

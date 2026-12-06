@@ -3,13 +3,22 @@ package tests
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"freetier2api-plugin/cpasdk/pluginabi"
 	"freetier2api-plugin/cpasdk/pluginapi"
 	"freetier2api-plugin/internal/app"
 	"freetier2api-plugin/internal/core"
+	"freetier2api-plugin/internal/hostbridge"
 	"freetier2api-plugin/internal/state"
+	"freetier2api-plugin/internal/vendors/cline"
 )
 
 // TestAppsHaveIsolatedRegistryAndState 验证 App 实例之间不共享注册表与状态。
@@ -87,6 +96,252 @@ func TestAppsIsolateLoginSessions(t *testing.T) {
 	if errPoll == nil {
 		t.Fatalf("second app should not own first app session, got %s", raw)
 	}
+}
+
+// TestAppsKeepVendorSnapshotsInResolvedStateDir 验证真实供应商发现按实例落盘与重启恢复。
+func TestAppsKeepVendorSnapshotsInResolvedStateDir(t *testing.T) {
+	for _, mode := range []string{"default", "env", "yaml"} {
+		t.Run(mode, func(t *testing.T) {
+			host := installFakeHost(t)
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("FREETIER2API_PLUGIN_HOME", "")
+			if err := os.MkdirAll(filepath.Join(home, ".cli-proxy-api"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(home, ".cli-proxy-api", "freetier")
+			yaml := ""
+			if mode != "default" {
+				dir = filepath.Join(home, "env-state")
+				t.Setenv("FREETIER2API_PLUGIN_HOME", dir)
+			}
+			if mode == "yaml" {
+				dir = filepath.Join(home, "yaml-state")
+				yaml = fmt.Sprintf("state_dir: %q\n", dir)
+			}
+			first := newSnapshotTestApp(t, yaml)
+			if first.Config().StateDir != dir {
+				t.Fatalf("resolved state dir = %q; want %q", first.Config().StateDir, dir)
+			}
+			otherDir := filepath.Join(home, "other-state")
+			second := newSnapshotTestApp(t, fmt.Sprintf("state_dir: %q\n", otherDir))
+			first.MutateState(func(s *state.State) { s.DisabledModels = []string{"fixture/disabled"} })
+			first.StopBackgroundWork()
+			statePath := filepath.Join(dir, "state.json")
+			stateBefore := readSnapshotTestFile(t, statePath)
+			path := filepath.Join(dir, "models", "cline.json")
+			otherPath := filepath.Join(otherDir, "models", "cline.json")
+			models := discoverSnapshotTestModels(t, host, first, 200, "fixture/fresh")
+			if len(models) != 1 || models[0].ID != "fixture/fresh" || models[0].DisplayName != "Fresh" || models[0].ContextLength != 12345 {
+				t.Fatalf("live models = %+v", models)
+			}
+			if _, err := os.Stat(path); err != nil {
+				_, otherErr := os.Stat(otherPath)
+				t.Fatalf("A snapshot missing: %v; B snapshot status: %v (B must not receive A models)", err, otherErr)
+			}
+			if _, err := os.Stat(otherPath); !os.IsNotExist(err) {
+				t.Fatalf("B snapshot before B discovery: %v", err)
+			}
+			original := readSnapshotTestFile(t, path)
+			if !strings.Contains(string(original), `"fixture/fresh"`) || strings.Contains(string(original), "fixture/second") {
+				t.Fatalf("snapshot = %s", original)
+			}
+			discoverSnapshotTestModels(t, host, second, 200, "fixture/second")
+			if got := readSnapshotTestFile(t, path); string(got) != string(original) {
+				t.Fatal("B discovery overwrote A snapshot")
+			}
+			if got := readSnapshotTestFile(t, statePath); string(got) != string(stateBefore) {
+				t.Fatal("model snapshot overwrote state.json")
+			}
+			first.StopBackgroundWork()
+			restarted := newSnapshotTestApp(t, fmt.Sprintf("state_dir: %q\n", dir))
+			models = discoverSnapshotTestModels(t, host, restarted, 503, "")
+			if len(models) != 1 || models[0].ID != "fixture/fresh" || models[0].DisplayName != "Fresh" || models[0].ContextLength != 12345 {
+				t.Fatalf("offline restart models = %+v", models)
+			}
+			if got := readSnapshotTestFile(t, path); string(got) != string(original) {
+				t.Fatal("offline fallback rewrote successful snapshot")
+			}
+			models = discoverSnapshotTestModels(t, host, restarted, 401, "")
+			if len(models) != 0 {
+				t.Fatalf("definitive auth failure restored models: %+v", models)
+			}
+			if got := readSnapshotTestFile(t, path); string(got) != string(original) {
+				t.Fatal("401 rewrote successful snapshot")
+			}
+			for _, broken := range []string{"", "{bad", `{"vendor":"cline","models":[{"ID":"fixture/partial"},{"ID":123}]}`} {
+				if broken == "" {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.WriteFile(path, []byte(broken), 0600); err != nil {
+					t.Fatal(err)
+				}
+				models = discoverSnapshotTestModels(t, host, restarted, 503, "")
+				if len(models) != 0 {
+					t.Fatalf("missing/broken snapshot restored models: %q => %+v", broken, models)
+				}
+				if broken == "" {
+					if _, err := os.Stat(path); !os.IsNotExist(err) {
+						t.Fatalf("offline discovery created snapshot: %v", err)
+					}
+				} else if string(readSnapshotTestFile(t, path)) != broken {
+					t.Fatal("failed discovery replaced broken snapshot")
+				}
+			}
+			if err := os.WriteFile(path, original, 0600); err != nil {
+				t.Fatal(err)
+			}
+			newDir := filepath.Join(home, "reconfigured")
+			raw, err := restarted.HandleMethod(pluginabi.MethodPluginReconfigure, mustMarshal(app.LifecycleRequest{ConfigYAML: []byte(fmt.Sprintf("state_dir: %q\ncline_base_url: https://catalog-fixture.invalid\n", newDir))}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var envelope abiEnvelope
+			if err := json.Unmarshal(raw, &envelope); err != nil || !envelope.OK {
+				t.Fatalf("reconfigure: %s / %v", raw, err)
+			}
+			discoverSnapshotTestModels(t, host, restarted, 200, "fixture/reconfigured")
+			if got := readSnapshotTestFile(t, path); string(got) != string(original) {
+				t.Fatal("new config wrote old snapshot directory")
+			}
+			if got := readSnapshotTestFile(t, filepath.Join(newDir, "models", "cline.json")); !strings.Contains(string(got), "fixture/reconfigured") {
+				t.Fatalf("new directory snapshot = %s", got)
+			}
+		})
+	}
+}
+
+func TestSnapshotWriteFailureKeepsLiveResult(t *testing.T) {
+	host := installFakeHost(t)
+	dir := t.TempDir()
+	instance := newSnapshotTestApp(t, fmt.Sprintf("state_dir: %q\n", dir))
+	path := filepath.Join(dir, "models")
+	if err := os.WriteFile(path, []byte("existing-file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	models := discoverSnapshotTestModels(t, host, instance, 200, "fixture/fresh")
+	if len(models) != 1 || models[0].ID != "fixture/fresh" {
+		t.Fatalf("write failure lost live models: %+v", models)
+	}
+	if string(readSnapshotTestFile(t, path)) != "existing-file" {
+		t.Fatal("write failure modified existing file")
+	}
+}
+
+func TestSnapshotRejectsHostRPCDefinitiveFailure(t *testing.T) {
+	for _, status := range []int{401, 403, 402, 503} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			host := installFakeHost(t)
+			dir := t.TempDir()
+			instance := newSnapshotTestApp(t, fmt.Sprintf("state_dir: %q\n", dir))
+			if got := discoverSnapshotTestModels(t, host, instance, 200, "fixture/fresh"); len(got) != 1 {
+				t.Fatalf("seed models = %+v", got)
+			}
+			path := filepath.Join(dir, "models", "cline.json")
+			before := readSnapshotTestFile(t, path)
+			var calls atomic.Int32
+			hostbridge.Configure(func(_ string, method string, payload any) (json.RawMessage, error) {
+				raw, err := json.Marshal(payload)
+				if err != nil {
+					return nil, err
+				}
+				var request struct {
+					Method string `json:"method"`
+					URL    string `json:"url"`
+				}
+				if err := json.Unmarshal(raw, &request); err != nil {
+					return nil, err
+				}
+				if method != pluginabi.MethodHostHTTPDo || request.Method != "GET" || request.URL != "https://catalog-fixture.invalid"+cline.ModelsPath {
+					return nil, fmt.Errorf("unexpected bridge request: %s %s", method, raw)
+				}
+				calls.Add(1)
+				return nil, fmt.Errorf("host.http.do: host_call_failed: %s", http.StatusText(status))
+			})
+			vendor, _ := instance.Registry().ByID("cline")
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			got, err := vendor.StaticModels(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("RPC requests = %d", calls.Load())
+			}
+			want := 0
+			if status == 503 {
+				want = 1
+			}
+			if len(got) != want {
+				t.Fatalf("RPC status %d restored %d models; want %d", status, len(got), want)
+			}
+			if string(readSnapshotTestFile(t, path)) != string(before) {
+				t.Fatal("RPC failure changed snapshot")
+			}
+		})
+	}
+}
+
+func newSnapshotTestApp(t *testing.T, yaml string) *app.App {
+	t.Helper()
+	instance, err := app.New(app.Options{Factories: []core.VendorFactory{{Instances: cline.Instances}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(instance.StopBackgroundWork)
+	cfg, err := instance.DecodeConfig([]byte(yaml + "cline_base_url: https://catalog-fixture.invalid\nlog_level: error\nlog_to_host: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := instance.ApplyConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := instance.LoadState(cfg); err != nil {
+		t.Fatal(err)
+	}
+	return instance
+}
+
+func discoverSnapshotTestModels(t *testing.T, host *fakeHost, instance *app.App, status int, id string) []pluginapi.ModelInfo {
+	t.Helper()
+	var matched atomic.Int32
+	body := `{"error":"fixture failure"}`
+	if status == 200 {
+		body = fmt.Sprintf(`{"free":[{"id":%q,"displayName":"Fresh","contextWindow":12345}]}`, id)
+	}
+	host.setUpstream(func(method, url, _ string) fakeUpstreamResponse {
+		if method == "GET" && url == "https://catalog-fixture.invalid"+cline.ModelsPath {
+			matched.Add(1)
+			return fakeUpstreamResponse{Status: status, Body: body}
+		}
+		return fakeUpstreamResponse{Status: 404, Body: `{}`}
+	})
+	before := host.UpstreamCalls()
+	vendor, ok := instance.Registry().ByID("cline")
+	if !ok {
+		t.Fatal("cline not registered")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	models, err := vendor.StaticModels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := host.UpstreamCalls() - before; got != 1 || matched.Load() != 1 {
+		t.Fatalf("fixture status %d requests: total=%d matched=%d", status, got, matched.Load())
+	}
+	return models
+}
+
+func readSnapshotTestFile(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }
 
 // recordingVendor 是一个只记录 Configure 输入的供应商桩，用于验证

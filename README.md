@@ -170,6 +170,8 @@ curl http://localhost:8317/v1/messages \
 | `host_log_file` | string | 自动探测 | 宿主日志文件路径。留空时按 `state_dir` 反推 `<base>/auths/logs/main.log` 或 `<base>/logs/main.log`，都不存在则不启用 |
 | `host_log_level` | string | `info` | 镜像到宿主日志的最低级别：`debug` / `info` / `error` |
 
+模型目录的成功快照保存在解析后的 `<state_dir>/models/<vendor>.json`；支持默认目录、`FREETIER2API_PLUGIN_HOME` 和自定义 `state_dir`，与 `state.json`、`trial_use.json` 共存。上游临时失败时可读取已有快照；无快照或快照损坏时不恢复编译期模型清单。
+
 ## 项目架构
 
 ```text
@@ -178,11 +180,12 @@ package main / cgo        C ABI 入口（main.go / cgo.go）
        ├─ internal/admin    管理接口：HTTP 路由/响应 + 全局配置 + 模型目录 + 控制台页
        ├─ internal/tasks    供应商无关的任务目录、排程、队列与执行引擎
        ├─ internal/auth     账号枚举/去重/批量执行/额度格式化 + 登录会话登记
+       ├─ internal/catalog  实时模型目录的状态目录快照与离线恢复
        ├─ internal/vendors/<name>   供应商协议与适配层（单包，文件名封闭白名单）
        │    ├─ adapter.go           [必备] core.Vendor 实现 + Instances/Configure/Match + ConfigFields
        │    ├─ chat.go              [必备] 协议端点/签名/请求头/载荷加工/传输/Chat/ChatStream/SSE
        │    ├─ credential.go        [必备] 凭证解析/归属判定/存储写回/设备身份/凭证辅助
-       │    ├─ models.go            [必备] 模型目录/探测 + bundledModels() 兜底
+       │    ├─ models.go            [必备] 模型目录/探测 + 实时目录快照兜底
        │    ├─ errors.go            [必备] 上游错误分类与可重试判定
        │    ├─ login.go             [必备] AuthMode + 登录流程 + 续期（只能有一个）
        │    ├─ tasks.go             [可选] 额度/签到/套餐领取/任务/每日奖励/账号资料
@@ -192,7 +195,7 @@ package main / cgo        C ABI 入口（main.go / cgo.go）
        └─ internal/core            供应商无关契约（Vendor、能力接口、注册表、凭证、错误分类）
 ```
 
-- 供应商包只允许依赖 `core`（契约）+ `hostbridge`（宿主通信）+ `logger`（日志），多一个都不行。
+- 供应商包只允许依赖 `catalog`（模型快照）+ `core`（契约）+ `hostbridge`（宿主通信）+ `logger`（日志），多一个都不行；`catalog` 不反向依赖供应商与业务层。
 - `internal/core` 只依赖标准库；`internal/app` 是最上层，且只有 `internal/app/vendors.go` 可以 import 具体供应商。
 - 新增内部包必须显式声明分层边界（`layerRules` / `internalPackages`）。
 - 根包（C ABI）的单测与源码同目录（`cgo_test.go`；宿主内存 / 只读页用例在 POSIX 上的 `cgo_hostbuffer_test.go`），不放进 `tests/`。
