@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
+	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 )
@@ -73,6 +76,106 @@ func TestFetchWorkspaceModels(t *testing.T) {
 	}
 }
 
+func TestSnapshotRestartPreservesModelSelection(t *testing.T) {
+	dir := t.TempDir()
+	var offline atomic.Bool
+	var configCalls, messageCalls atomic.Int32
+	var selections []map[string]any
+	hostbridge.Configure(func(_ string, method string, payload any) (json.RawMessage, error) {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		var req struct {
+			Method string `json:"method"`
+			URL    string `json:"url"`
+			Body   []byte `json:"body"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		parsed, err := url.Parse(req.URL)
+		if err != nil {
+			return nil, err
+		}
+		if parsed.Host != "workspace.test" && !(parsed.Host == "agent-stream.minimaxi.com" && parsed.Path == fmt.Sprintf(EpMessage, "fixture-session")) {
+			return nil, fmt.Errorf("unexpected host: %s", req.URL)
+		}
+		status, body := 200, ""
+		switch {
+		case req.Method == "GET" && parsed.Path == EpConfig:
+			configCalls.Add(1)
+			if offline.Load() {
+				status, body = 503, `{}`
+			} else {
+				body = workspaceConfigBody
+			}
+		case req.Method == "POST" && parsed.Path == fmt.Sprintf(EpSession, "fixture-agent"):
+			body = `{"session_id":"fixture-session"}`
+		case req.Method == "POST" && parsed.Path == fmt.Sprintf(EpMessage, "fixture-session"):
+			var sent map[string]any
+			if err := json.Unmarshal(req.Body, &sent); err != nil {
+				return nil, err
+			}
+			selection, _ := sent["model"].(map[string]any)
+			selections = append(selections, selection)
+			messageCalls.Add(1)
+			body = "fixture response"
+		default:
+			return nil, fmt.Errorf("unexpected %s %s %s", method, req.Method, req.URL)
+		}
+		return json.Marshal(map[string]any{"StatusCode": status, "Body": []byte(body)})
+	})
+	t.Cleanup(func() { hostbridge.Configure(nil) })
+	env := core.Env{ConfigStateDir: func() string { return dir }}
+	first := newInstance(env, RegionCN).(*adapter)
+	first.baseURL = "https://workspace.test"
+	cred := &core.Credential{Native: &Credential{Region: RegionCN, AccessToken: "fixture", UserID: "fixture-user", AgentID: "fixture-agent"}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if got, err := first.ModelsForAuth(ctx, cred); err != nil || !hasModelID(got, "minimax-m3.1-flash-thinking") {
+		t.Fatalf("live discovery = %+v / %v", got, err)
+	}
+	path := filepath.Join(dir, "models", "minimaxcode.json")
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configCalls.Load() != 1 {
+		t.Fatalf("live config calls = %d", configCalls.Load())
+	}
+	offline.Store(true)
+	restarted := newInstance(env, RegionCN).(*adapter)
+	restarted.baseURL = "https://workspace.test"
+	ctx = catalog.WithStore(ctx, catalog.ForStateDir(dir))
+	for _, id := range []string{"minimax-m3.1-flash", "minimax-m3.1-flash-thinking"} {
+		body, _, _, err := doMessageRequest(ctx, cred.Native.(*Credential), &core.ExecuteRequest{Model: id, Payload: []byte(`{"messages":[{"role":"user","content":"hello"}]}`)}, restarted.baseURL, &restarted.workspace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := body.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if configCalls.Load() != 2 || messageCalls.Load() != 2 {
+		t.Fatalf("calls config=%d message=%d", configCalls.Load(), messageCalls.Load())
+	}
+	for i, sent := range selections {
+		if sent["model_id"] != "MiniMax-M3.1-Flash" || sent["provider_id"] != "minimax" {
+			t.Errorf("outbound selection %d = %+v", i, sent)
+		}
+		if i == 1 && sent["variant"] != "thinking" {
+			t.Errorf("thinking selection = %+v", sent)
+		}
+		if i == 0 && sent["variant"] != nil {
+			t.Errorf("normal selection = %+v", sent)
+		}
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != string(original) {
+		t.Fatalf("offline request changed snapshot: %v", err)
+	}
+}
+
 func TestFetchWorkspaceModelsRejectsUpstreamError(t *testing.T) {
 	base, _ := stubWorkspaceHost(t, http.StatusInternalServerError, `{}`)
 	if _, err := fetchWorkspaceModels(context.Background(), &Credential{Region: RegionCN, AccessToken: "t"}, base); err == nil {
@@ -86,19 +189,19 @@ func TestResolveWorkspaceModel(t *testing.T) {
 	cache := &workspaceCache{}
 	cred := &Credential{Region: RegionCN, AccessToken: "t", UserID: "u1"}
 
-	bundled, _ := findModel("minimax-m3.1-flash")
+	bundled, _ := findModel(catalog.Store{}, "minimax-m3.1-flash")
 	id, variant, ok := resolveWorkspaceModel(context.Background(), cache, cred, base, "minimax-m3.1-flash", bundled)
 	if !ok || id != "MiniMax-M3.1-Flash" || variant != "" {
 		t.Fatalf("resolve = %q %q %v", id, variant, ok)
 	}
 
-	thinking, _ := findModel("minimax-m3.1-flash-thinking")
+	thinking, _ := findModel(catalog.Store{}, "minimax-m3.1-flash-thinking")
 	id, variant, ok = resolveWorkspaceModel(context.Background(), cache, cred, base, "minimax-m3.1-flash-thinking", thinking)
 	if !ok || id != "MiniMax-M3.1-Flash" || variant != "thinking" {
 		t.Fatalf("thinking resolve = %q %q %v", id, variant, ok)
 	}
 
-	agent, _ := findModel("minimax-agent")
+	agent, _ := findModel(catalog.Store{}, "minimax-agent")
 	if _, _, ok = resolveWorkspaceModel(context.Background(), cache, cred, base, "minimax-agent", agent); ok {
 		t.Fatal("workspace must not match minimax-agent")
 	}
@@ -163,11 +266,16 @@ func TestPrepareReusesWorkspaceCatalog(t *testing.T) {
 	}
 }
 
-// TestModelsForAuthMergesStaticAndWorkspace 验证注册表以内置目录为骨架，
+// TestModelsForAuthMergesStaticAndWorkspace 验证注册表以落盘快照为骨架，
 // 保留 -thinking 入口并补上工作区新增模型。
 func TestModelsForAuthMergesStaticAndWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	catalog.ForStateDir(dir).Save(catalogVendor, []Model{
+		{ID: "minimax-m3", Name: "MiniMax M3", ContextWindow: 1000000, MaxOutput: 16384, SupportsTools: true, UpstreamModel: "MiniMax-M3"},
+		{ID: "minimax-m3-thinking", Name: "MiniMax M3 Thinking", ContextWindow: 1000000, MaxOutput: 16384, SupportsTools: true, IsReasoning: true, UpstreamModel: "MiniMax-M3"},
+	})
 	base, _ := stubWorkspaceHost(t, http.StatusOK, workspaceConfigBody)
-	v := newInstance(core.Env{}, RegionCN).(*adapter)
+	v := newInstance(core.Env{ConfigStateDir: func() string { return dir }}, RegionCN).(*adapter)
 	v.baseURL = base
 	cred := &core.Credential{Native: &Credential{Region: RegionCN, AccessToken: "t", UserID: "u3"}}
 
@@ -180,7 +288,7 @@ func TestModelsForAuthMergesStaticAndWorkspace(t *testing.T) {
 		seen[model.ID]++
 	}
 	for _, want := range []string{
-		"minimax-agent", "minimax-m3-thinking", "minimax-m3.1-flash",
+		"minimax-agent", "minimax-m3", "minimax-m3-thinking", "minimax-m3.1-flash",
 		"minimax-m3.1-flash-thinking", "minimax-m4", "minimax-m4-thinking",
 	} {
 		if seen[want] != 1 {
@@ -203,10 +311,12 @@ func TestModelsForAuthMergesStaticAndWorkspace(t *testing.T) {
 	t.Fatal("minimax-m4 missing from merged catalog")
 }
 
-// TestModelsForAuthFallsBackToStatic 验证上游不可用或凭证不可解析时仍给内置清单。
+// TestModelsForAuthFallsBackToStatic 验证上游不可用或凭证不可解析时回落到
+// 落盘快照；没有快照就只剩协议默认的 Agent 模式，不编造模型。
 func TestModelsForAuthFallsBackToStatic(t *testing.T) {
+	dir := t.TempDir()
 	base, _ := stubWorkspaceHost(t, http.StatusInternalServerError, `{}`)
-	v := newInstance(core.Env{}, RegionCN).(*adapter)
+	v := newInstance(core.Env{ConfigStateDir: func() string { return dir }}, RegionCN).(*adapter)
 	v.baseURL = base
 	cred := &core.Credential{Native: &Credential{Region: RegionCN, AccessToken: "t", UserID: "u4"}}
 
@@ -214,8 +324,8 @@ func TestModelsForAuthFallsBackToStatic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ModelsForAuth: %v", err)
 	}
-	if !hasModelID(models, "minimax-m3-thinking") {
-		t.Fatalf("static fallback missing thinking entry: %+v", models)
+	if !hasModelID(models, "minimax-agent") {
+		t.Fatalf("static fallback missing agent entry: %+v", models)
 	}
 
 	v2 := newInstance(core.Env{}, RegionCN).(*adapter)

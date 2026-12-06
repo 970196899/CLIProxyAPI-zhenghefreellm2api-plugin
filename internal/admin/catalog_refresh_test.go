@@ -16,6 +16,9 @@ import (
 
 // refreshingVendor 同时实现 StaticModels 与 ModelRefresher，用来验证
 // 「强制刷新走 RefreshModels、常规探测走 StaticModels」这条分流。
+//
+// 计数用 atomic：探测在后台 goroutine 里跑（EnsureModels），测试在主 goroutine
+// 读计数，普通 int 会被 -race 判成数据竞争（CI 的 race 门禁会挂）。
 type refreshingVendor struct {
 	fakeVendor
 	models       []pluginapi.ModelInfo

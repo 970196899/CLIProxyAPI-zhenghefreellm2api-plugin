@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -175,6 +176,27 @@ func TestInitHostSinkDisabled(t *testing.T) {
 	if strings.Contains(string(data), "关闭后不该写") {
 		t.Fatal("sink 关闭时不该写入")
 	}
+}
+
+func TestHostSinkConcurrentReconfigureAndWrite(t *testing.T) {
+	resetHostSink(t)
+	path := seedLog(t, "seed\n")
+	InitHostSink(true, path, LevelInfo)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			InitHostSink(i%2 == 0, path, LevelInfo)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			host.write(LevelInfo, "INFO", time.Now(), "concurrent")
+		}
+	}()
+	wg.Wait()
 }
 
 // TestLogMirrorsIntoHostFile 走公开的 Info 入口，确认整条链路接通。

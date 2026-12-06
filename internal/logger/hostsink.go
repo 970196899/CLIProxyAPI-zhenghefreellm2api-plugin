@@ -172,11 +172,11 @@ func (h *hostSink) readyLocked(now time.Time) bool {
 
 // write 把一条日志追加到宿主日志文件。调用方已按级别过滤。
 func (h *hostSink) write(lvl Level, label string, now time.Time, message string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	if !h.enabled || lvl < h.minLevel {
 		return
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
 
 	if !h.readyLocked(now) {
 		return

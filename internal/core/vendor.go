@@ -146,9 +146,18 @@ type VendorFactory struct {
 
 // Env 是供应商实例的运行时依赖。
 type Env struct {
-	Host     Host
-	Registry *Registry
-	Logins   LoginSessions
+	Host           Host
+	Registry       *Registry
+	Logins         LoginSessions
+	ConfigStateDir func() string
+}
+
+// ResolvedStateDir 优先使用组合根已解析的配置目录，不受宿主页面覆盖影响。
+func (e Env) ResolvedStateDir() string {
+	if e.ConfigStateDir != nil {
+		return e.ConfigStateDir()
+	}
+	return e.Settings().StateDir
 }
 
 // Settings 返回当前全局设置快照。

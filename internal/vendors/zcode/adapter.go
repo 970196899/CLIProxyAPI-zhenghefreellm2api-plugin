@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
+	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 )
 
@@ -150,6 +151,7 @@ func (v *adapter) LegacyIDs() []string {
 
 // StaticModels 返回模型清单。
 func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	ctx = catalog.WithStore(ctx, catalog.ForStateDir(v.Env.ResolvedStateDir()))
 	models, errModels := FetchModels(ctx)
 	if errModels != nil {
 		return nil, errModels

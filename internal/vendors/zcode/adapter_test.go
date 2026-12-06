@@ -131,7 +131,11 @@ func TestLegacyZCodeCredentialMigratesToGlobal(t *testing.T) {
 // 上游不给数值倍率，控制台不能永远显示「—」。
 func TestModelCreditsReportSubscription(t *testing.T) {
 	instance := newInstance(core.Env{}, VendorIDCN, VendorNameCN, RegionCN, ProviderBigmodel)
-	models := bundledModels()
+	models := []Model{
+		{ID: "GLM-5.4"},
+		{ID: "GLM-5.3"},
+		{ID: "GLM-5.3-Flash"},
+	}
 	instance.applyModelCredits(models)
 
 	credits := instance.ModelCredits()

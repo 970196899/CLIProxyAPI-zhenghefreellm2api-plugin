@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
+	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 )
 
@@ -47,6 +48,7 @@ func (v *adapter) Configure(_ core.Settings, raw map[string]string) {
 // 不混入福利专用模型，也不在目录查询失败时猜测可计费的模型。
 func (v *adapter) fetchModels(ctx context.Context, cred *Credential) ([]Model, error) {
 	if !v.creditEnabled.Load() {
+		ctx = catalog.WithStore(ctx, catalog.ForStateDir(v.Env.ResolvedStateDir()))
 		return FetchModels(ctx, cred)
 	}
 	if cred == nil {

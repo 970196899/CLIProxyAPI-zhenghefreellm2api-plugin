@@ -124,6 +124,26 @@ func TestIsAuthExpiredOnlyMatches401(t *testing.T) {
 	}
 }
 
+func TestIsDefinitiveFailureRecognizesHostRPCStatus(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		want   bool
+	}{{401, true}, {403, true}, {402, true}, {429, false}, {503, false}} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			err := fmt.Errorf("fetch catalog: %w", fmt.Errorf("host.http.do: host_call_failed: %s", http.StatusText(tc.status)))
+			if got := IsDefinitiveFailure(err); got != tc.want {
+				t.Fatalf("status %d definitive = %v; want %v", tc.status, got, tc.want)
+			}
+		})
+	}
+	if IsDefinitiveFailure(errors.New("Unauthorized local operation")) {
+		t.Fatal("ordinary text must not be classified as host RPC")
+	}
+	if IsDefinitiveFailure(&Failure{Kind: FailureKindWAFBlock, Status: 403}) {
+		t.Fatal("explicit transient WAF classification must remain unchanged")
+	}
+}
+
 // TestIsTransientFailureOnlyTrustsClassification 锁定「只按分类重试」。
 //
 // 按状态码猜（502/503 一律重试）会把上游明确拒绝也当成抖动；分类结果才是

@@ -153,7 +153,7 @@
     // 计数与账号表同一口径：有筛选时给「可见 / 总数」，无筛选时只给总数。
     // 这里是 modelCount 的唯一写入点——调用方再写一次会覆盖成总数。
     setText("modelCount", allModels.length
-      ? "（" + (filter ? list.length + " / " + allModels.length : allModels.length) + "）"
+      ? t("（") + (filter ? list.length + " / " + allModels.length : allModels.length) + t("）")
       : "");
 
     // 没有模型时只留一行提示，不要渲染一张全是 "—" 的空表。
@@ -215,6 +215,8 @@
     var key = String(model.scope_id || model.id);
     checkbox.checked = !!selectedModels[key];
     checkbox.setAttribute("data-model-id", key);
+    // 与账号表一致：勾选框没有 <label>，用模型名当可访问名称。
+    checkbox.setAttribute("aria-label", model.alias || model.name || model.id || t("选择模型"));
     checkbox.addEventListener("change", function () {
       if (checkbox.checked) selectedModels[key] = true;
       else delete selectedModels[key];
