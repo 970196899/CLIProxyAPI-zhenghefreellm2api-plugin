@@ -158,9 +158,12 @@
 
     // 没有模型时只留一行提示，不要渲染一张全是 "—" 的空表。
     if (!list.length) {
-      host.appendChild(el("div", allModels.length
+      var emptyState = el("div", allModels.length
         ? t("没有匹配「") + filter + t("」的模型。")
-        : t("暂无模型清单，正在从上游获取…"), "muted"));
+        : t("暂无模型清单，正在从上游获取…"),
+        "model-empty-state" + (allModels.length ? " is-filtered" : ""));
+      emptyState.setAttribute("role", "status");
+      host.appendChild(emptyState);
       return;
     }
     var columns = visibleColumns();

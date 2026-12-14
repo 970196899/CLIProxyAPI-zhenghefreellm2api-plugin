@@ -612,6 +612,7 @@ func TestConsoleLoadModelsButtonRefreshesUpstream(t *testing.T) {
 		"Math.min(modelsPollDelay * 2, 30000)", // 轮询退避并限制频率
 		`setAttribute("aria-busy", "true")`,   // 手动刷新时显示忙碌状态
 		`t("正在读取模型清单…")`,                  // 按钮状态有明确文案
+		"model-empty-state",                   // 空目录与筛选无结果有独立布局
 	} {
 		if !strings.Contains(page, literal) {
 			t.Fatalf("console page missing model-refresh wiring (%s)", literal)

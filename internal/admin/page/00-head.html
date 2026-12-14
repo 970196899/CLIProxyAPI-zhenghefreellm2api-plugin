@@ -171,6 +171,40 @@ button.primary:hover { background: var(--grad); filter: brightness(1.08); color:
 button.primary:active { transform: scale(.98); }
 /* 删除等危险操作：默认与普通按钮一致，悬停才转红（对应 JS 里的 "act danger"）。 */
 button.act.danger:hover:not(:disabled) { color: var(--err); border-color: var(--err); background: var(--err-soft); }
+button#btnLoadModels[aria-busy="true"] { display: inline-flex; align-items: center; gap: 8px; }
+button#btnLoadModels[aria-busy="true"]::before {
+  content: ""; width: 12px; height: 12px; flex: none; border: 2px solid currentColor;
+  border-right-color: transparent; border-radius: 50%; animation: model-refresh-spin .8s linear infinite;
+}
+@keyframes model-refresh-spin { to { transform: rotate(360deg); } }
+#modelCount:not(:empty) {
+  display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 999px;
+  color: var(--accent); background: var(--accent-soft); font-variant-numeric: tabular-nums;
+}
+.model-probe-status {
+  display: flex; align-items: center; gap: 9px; margin-top: 10px; padding: 9px 12px;
+  border: 1px solid rgba(210,168,95,.34); border-radius: 10px;
+  color: var(--warn); background: var(--warn-soft); font-size: 12.5px;
+}
+.model-probe-status[hidden] { display: none; }
+.model-probe-status::before {
+  content: ""; width: 8px; height: 8px; flex: none; border-radius: 50%;
+  background: var(--warn); box-shadow: 0 0 0 4px rgba(210,168,95,.13);
+}
+.model-empty-state {
+  display: grid; place-items: center; min-height: 150px; padding: 22px;
+  border: 1px dashed var(--border-strong); border-radius: 12px;
+  color: var(--muted); background: rgba(255,255,255,.018); text-align: center;
+}
+.model-empty-state::before {
+  content: ""; width: 28px; height: 28px; margin-bottom: 8px; border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: radial-gradient(circle, var(--accent-soft) 0 38%, transparent 42%);
+}
+.model-empty-state.is-filtered {
+  min-height: 72px; border-style: solid; background: transparent;
+}
+.model-empty-state.is-filtered::before { display: none; }
 
 table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12.5px;
         font-variant-numeric: tabular-nums; }
