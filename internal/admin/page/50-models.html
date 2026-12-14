@@ -44,6 +44,7 @@
   var selectedModels = {};
   var columnPrefs = readColumnPrefs();
   var creditsSortOrder = null; // null | "asc" | "desc"
+  var activeModelVendor = "";
 
   function readColumnPrefs() {
     try {
@@ -96,10 +97,58 @@
     renderModels();
   }
 
+  function modelVendorKey(model) {
+    return String(model.vendor_id || "") + "|" + String(model.realm || "");
+  }
+
+  function renderModelVendorFilter() {
+    var host = document.getElementById("modelVendorFilter");
+    if (!host) return;
+    host.textContent = "";
+    var groups = {};
+    allModels.forEach(function (model) {
+      var key = modelVendorKey(model);
+      if (!groups[key]) groups[key] = { label: vendorLabel(model.vendor_id, model.realm), count: 0 };
+      groups[key].count++;
+    });
+    var keys = Object.keys(groups).sort(function (a, b) {
+      return groups[a].label.localeCompare(groups[b].label);
+    });
+    if (activeModelVendor && !Object.prototype.hasOwnProperty.call(groups, activeModelVendor)) {
+      activeModelVendor = "";
+    }
+    host.hidden = keys.length < 2;
+    if (host.hidden) {
+      activeModelVendor = "";
+      return;
+    }
+
+    function addTab(key, label, count) {
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "model-vendor-tab" + (activeModelVendor === key ? " is-active" : "");
+      button.setAttribute("aria-pressed", activeModelVendor === key ? "true" : "false");
+      button.appendChild(document.createTextNode(label));
+      var badge = el("span", count, "model-vendor-count");
+      button.appendChild(badge);
+      button.addEventListener("click", function () {
+        activeModelVendor = key;
+        renderModels();
+      });
+      host.appendChild(button);
+    }
+
+    addTab("", t("全部渠道"), allModels.length);
+    keys.forEach(function (key) {
+      addTab(key, groups[key].label, groups[key].count);
+    });
+  }
+
   function renderModels() {
     var host = document.getElementById("models");
     host.textContent = "";
     var filter = (document.getElementById("modelFilter").value || "").trim().toLowerCase();
+    renderModelVendorFilter();
     // 勾选集合按**全部模型**对齐：已下线的模型不该留着勾选状态，
     // 否则下一次批量操作会把一个不存在的 ID 发给后端。
     var present = {};
@@ -108,6 +157,7 @@
       if (!present[key]) delete selectedModels[key];
     });
     var list = allModels.filter(function (m) {
+      if (activeModelVendor && modelVendorKey(m) !== activeModelVendor) return false;
       if (!filter) return true;
       var vendor = vendorLabel(m.vendor_id, m.realm);
       var bareID = String(m.id || "");
@@ -154,18 +204,23 @@
     });
     // 计数与账号表同一口径：有筛选时给「可见 / 总数」，无筛选时只给总数。
     // 这里是 modelCount 的唯一写入点——调用方再写一次会覆盖成总数。
+    var filtered = !!filter || !!activeModelVendor;
     setText("modelCount", allModels.length
-      ? t("（") + (filter ? list.length + " / " + allModels.length : allModels.length) + t("）")
+      ? t("（") + (filtered ? list.length + " / " + allModels.length : allModels.length) + t("）")
       : "");
 
     // 没有模型时只留一行提示，不要渲染一张全是 "—" 的空表。
     if (!list.length) {
-      var emptyState = el("div", allModels.length
-        ? t("没有匹配「") + filter + t("」的模型。")
-        : t("暂无模型清单，正在从上游获取…"),
+      var emptyMessage = !allModels.length
+        ? t("暂无模型清单，正在从上游获取…")
+        : (filter
+          ? t("没有匹配「") + filter + t("」的模型。")
+          : t("该渠道暂无模型。"));
+      var emptyState = el("div", emptyMessage,
         "model-empty-state" + (allModels.length ? " is-filtered" : ""));
       emptyState.setAttribute("role", "status");
       host.appendChild(emptyState);
+      syncModelActions();
       return;
     }
     var columns = visibleColumns();
@@ -208,6 +263,7 @@
     });
     host.appendChild(table);
     syncScrollHints();
+    syncModelActions();
   }
 
   // ---- 模型表的单元格 ----
@@ -225,6 +281,7 @@
     checkbox.addEventListener("change", function () {
       if (checkbox.checked) selectedModels[key] = true;
       else delete selectedModels[key];
+      syncModelActions();
     });
     cell.appendChild(checkbox);
     return cell;
@@ -303,8 +360,7 @@
     return Object.keys(selectedModels);
   }
 
-  // setAllModelsSelected 勾选/取消**当前可见**的模型（与账号表同一语义）。
-  // 被筛选隐藏的行不动它们的勾选：筛选只决定看得见哪些行。
+  // 全选只作用于当前可见模型；清空会一并移除被筛选隐藏模型的勾选。
   function setAllModelsSelected(selected) {
     Array.prototype.forEach.call(
       document.querySelectorAll("#models input[type=checkbox][data-model-id]"),
@@ -314,6 +370,19 @@
         if (selected) selectedModels[key] = true;
         else delete selectedModels[key];
       });
+    if (!selected) {
+      Object.keys(selectedModels).forEach(function (key) { delete selectedModels[key]; });
+    }
+    syncModelActions();
+  }
+
+  function syncModelActions() {
+    var count = selectedModelIDs().length;
+    setText("modelSelectionCount", count ? t("已选 ") + count : t("未选择模型"));
+    ["btnDisableModels", "btnEnableModels"].forEach(function (id) {
+      var button = document.getElementById(id);
+      if (button) button.disabled = count === 0;
+    });
   }
 
   // toggleModels 批量禁用/启用选中的模型。

@@ -640,6 +640,14 @@ func TestConsoleModelTableMergesIDAndCredits(t *testing.T) {
 		`"credit-free"`,
 		`"credit-unknown"`,
 		`String(m.credits || "")`,
+		`id="modelVendorFilter"`,
+		`id="modelSelectionCount"`,
+		"function renderModelVendorFilter()",
+		`aria-pressed`,
+		"function syncModelActions()",
+		`button.disabled = count === 0`,
+		`.model-toolbar {`,
+		`.model-vendor-tab.is-active`,
 		`"✎"`,              // 铅笔图标（字面量，不引入 SVG/innerHTML）
 		"creditsSortOrder", // 倍率列点击排序
 		"modelCreditValue", // 倍率值解析（无倍率沉底）
