@@ -400,9 +400,11 @@
       renderModels();
       // 后端仍在为缺缓存的供应商补探测：最多等二轮（约 6 秒）再收手，
       // 避免页面停在「少了几家」的半成品状态，也不会无限轮询。
-      if (data && data.pending_probes && modelsPollLeft > 0) {
-        modelsPollLeft--;
-        setTimeout(function () { loadModels(false); }, 3000);
+      if (data && data.pending_probes) {
+        if (modelsPollLeft > 0) {
+          modelsPollLeft--;
+          setTimeout(function () { loadModels(false); }, 3000);
+        }
         return;
       }
       if (allModels.length || !autoRefresh || modelsLoaded) return;

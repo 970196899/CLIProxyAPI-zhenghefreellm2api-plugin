@@ -7,6 +7,7 @@ package admin
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -446,8 +447,17 @@ func equalCachedModels(a, b []core.CachedModel) bool {
 	}
 	for _, item := range b {
 		prev, ok := index[key{item.VendorID, item.ID}]
-		if !ok || prev.Name != item.Name || prev.ContextLength != item.ContextLength ||
-			prev.MaxOutputTokens != item.MaxOutputTokens || prev.Credits != item.Credits {
+		if !ok || prev.Name != item.Name || prev.Description != item.Description ||
+			prev.Realm != item.Realm || prev.ContextLength != item.ContextLength ||
+			prev.MaxOutputTokens != item.MaxOutputTokens ||
+			!slices.Equal(prev.Efforts, item.Efforts) ||
+			prev.DefaultEffort != item.DefaultEffort ||
+			prev.DynamicAllowed != item.DynamicAllowed ||
+			prev.SupportsImages != item.SupportsImages ||
+			prev.SupportsTool != item.SupportsTool ||
+			prev.CanDisableThink != item.CanDisableThink ||
+			prev.OnlyReasoning != item.OnlyReasoning ||
+			prev.Credits != item.Credits {
 			return false
 		}
 	}
@@ -593,13 +603,15 @@ func (c *Catalog) LoadCachedState(cached []core.CachedModel) {
 		// 手工拼 ModelInfo 会漏掉 SupportedInputModalities / SupportedParameters，
 		// 重启后到下一轮探测成功前，控制台会显示成「不支持」。
 		model := core.ModelInfoToPluginAPI(vendorID, core.ModelDescriptor{
-			ID:              item.ID,
-			Name:            item.Name,
-			Description:     item.Description,
-			ContextLength:   item.ContextLength,
-			MaxOutputTokens: item.MaxOutputTokens,
-			SupportsImages:  item.SupportsImages,
-			SupportsTools:   item.SupportsTool,
+			ID:                 item.ID,
+			Name:               item.Name,
+			Description:        item.Description,
+			ContextLength:      item.ContextLength,
+			MaxOutputTokens:    item.MaxOutputTokens,
+			DynamicAllowed:     item.DynamicAllowed,
+			SupportsImages:     item.SupportsImages,
+			SupportsTools:      item.SupportsTool,
+			CanDisableThinking: item.CanDisableThink,
 		})
 		model.Thinking = thinkingFromCached(item)
 		entry.models = append(entry.models, model)
@@ -646,7 +658,11 @@ func (c *Catalog) CachedState() []core.CachedModel {
 			}
 			if model.Thinking != nil {
 				cachedModel.Efforts = append([]string(nil), model.Thinking.Levels...)
-				cachedModel.DefaultEffort = model.Thinking.Levels[0]
+				cachedModel.DynamicAllowed = model.Thinking.DynamicAllowed
+				cachedModel.CanDisableThink = model.Thinking.ZeroAllowed
+				if len(model.Thinking.Levels) > 0 {
+					cachedModel.DefaultEffort = model.Thinking.Levels[0]
+				}
 			}
 			cachedModel.SupportsImages = core.ModelSupportsImages(model)
 			cachedModel.SupportsTool = core.ModelSupportsTools(model)
@@ -696,10 +712,14 @@ func cachedForVendor(cached []core.CachedModel, vendorID string) []core.CachedMo
 }
 
 func thinkingFromCached(item core.CachedModel) *pluginapi.ThinkingSupport {
-	if len(item.Efforts) == 0 && item.DefaultEffort == "" {
+	if len(item.Efforts) == 0 && item.DefaultEffort == "" && !item.DynamicAllowed && !item.CanDisableThink {
 		return nil
 	}
-	return &pluginapi.ThinkingSupport{Levels: append([]string(nil), item.Efforts...), DynamicAllowed: item.DefaultEffort != ""}
+	return &pluginapi.ThinkingSupport{
+		Levels:         append([]string(nil), item.Efforts...),
+		DynamicAllowed: item.DynamicAllowed || item.DefaultEffort != "",
+		ZeroAllowed:    item.CanDisableThink,
+	}
 }
 
 // aliasScopedKey 是别名表的键：<vendorID>:<官方模型 ID>。

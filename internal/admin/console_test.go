@@ -601,9 +601,10 @@ func TestConsoleLoadModelsButtonRefreshesUpstream(t *testing.T) {
 	page := Page("/plugins/freetier")
 
 	for _, literal := range []string{
-		`api("POST", "/models/refresh"`, // 真正触发上游拉取
-		`refreshModels(false);`,         // 按钮绑定到刷新入口
-		"从上游刷新失败：",                      // 上游错误原样呈现
+		`api("POST", "/models/refresh"`,      // 真正触发上游拉取
+		`refreshModels(false);`,              // 按钮绑定到刷新入口
+		"从上游刷新失败：",                           // 上游错误原样呈现
+		"if (data && data.pending_probes) {", // 后台探测未结束时不重复强制拉取
 	} {
 		if !strings.Contains(page, literal) {
 			t.Fatalf("console page missing model-refresh wiring (%s)", literal)
