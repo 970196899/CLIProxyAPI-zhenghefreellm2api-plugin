@@ -608,6 +608,8 @@ func TestConsoleLoadModelsButtonRefreshesUpstream(t *testing.T) {
 		`id="modelProbeStatus"`,               // 明确提示模型清单仍在加载
 		`aria-live="polite"`,                  // 异步状态更新对屏幕阅读器可见
 		"data.pending_probes > 0",             // 只在确有后台探测时显示提示
+		"function scheduleModelsPoll()",       // 探测超出首轮等待后仍会继续更新状态
+		"Math.min(modelsPollDelay * 2, 30000)", // 轮询退避并限制频率
 	} {
 		if !strings.Contains(page, literal) {
 			t.Fatalf("console page missing model-refresh wiring (%s)", literal)

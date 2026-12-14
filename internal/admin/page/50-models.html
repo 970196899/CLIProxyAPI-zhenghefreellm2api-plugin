@@ -384,8 +384,25 @@
 
   // modelsLoaded 标记是否已尝试过拉取，避免自动刷新与手动刷新互相触发。
   var modelsLoaded = false;
-  // modelsPollLeft 是等待后端补探测完成的剩余轮询次数。
-  var modelsPollLeft = 2;
+  var modelsPollTimer = null;
+  var modelsPollDelay = 3000;
+
+  function scheduleModelsPoll() {
+    if (modelsPollTimer !== null) return;
+    modelsPollTimer = setTimeout(function () {
+      modelsPollTimer = null;
+      loadModels(false);
+    }, modelsPollDelay);
+    modelsPollDelay = Math.min(modelsPollDelay * 2, 30000);
+  }
+
+  function stopModelsPoll() {
+    if (modelsPollTimer !== null) {
+      clearTimeout(modelsPollTimer);
+      modelsPollTimer = null;
+    }
+    modelsPollDelay = 3000;
+  }
 
   // loadModels 读取模型清单；本地缓存为空时自动触发一次上游刷新。
   //
@@ -405,15 +422,13 @@
       // renderModels 负责计数文案，这里不再写一次（旧实现会把「可见 / 总数」
       // 覆盖成总数，筛选时计数看起来像没生效）。
       renderModels();
-      // 后端仍在为缺缓存的供应商补探测：最多等二轮（约 6 秒）再收手，
-      // 避免页面停在「少了几家」的半成品状态，也不会无限轮询。
+      // 持续显示真实探测状态；退避到最长 30 秒，避免长时间探测时状态过期，
+      // 同时控制后台轮询频率。
       if (data && data.pending_probes) {
-        if (modelsPollLeft > 0) {
-          modelsPollLeft--;
-          setTimeout(function () { loadModels(false); }, 3000);
-        }
+        scheduleModelsPoll();
         return;
       }
+      stopModelsPoll();
       if (allModels.length || !autoRefresh || modelsLoaded) return;
       modelsLoaded = true;
       // 缓存为空：自动从上游拉一次（只做一次，避免失败时反复打上游）。
@@ -430,7 +445,7 @@
     var btn = document.getElementById("btnLoadModels");
     if (btn) btn.disabled = true;
     modelsLoaded = true;        // 已手动刷新，不再触发首屏自动刷新
-    modelsPollLeft = 2;
+    stopModelsPoll();
     if (!quiet) banner("ok", t("正在从上游拉取模型清单…"), 0);
     api("POST", "/models/refresh", {}).then(function (data) {
       var count = (data && data.models) || 0;
