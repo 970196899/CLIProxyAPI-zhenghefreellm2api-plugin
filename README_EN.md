@@ -1,6 +1,6 @@
 # FreeTier 2API Plugin
 
-[![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat&logo=go)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.26.10-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![CLIProxyAPI](https://img.shields.io/badge/CLIProxyAPI-Plugin-2496ED?style=flat)](https://github.com/router-for-me/CLIProxyAPI)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
@@ -15,6 +15,7 @@ If this project helps you, a Star would mean a lot.
 ## Features
 
 - Native integration with CLIProxyAPI's Anthropic `/v1/messages`, OpenAI `/v1/chat/completions`, and OpenAI `/v1/responses` endpoints without running a separate gateway service
+- CPA plugin ABI/API contract synced to v8.1.27 (Schema 13), with registration negotiation for older host schemas
 - Supports 14 free-tier provider instances across 8 vendor families (AutoClaw CN/Global and Raccoon included) with strict per-vendor credential isolation and no account cap
 - Every provider's model catalog is discovered from upstream; the plugin does not invent local models, and reports errors when upstream discovery fails. Manual refresh contacts upstream directly. Custom model aliases and cross-provider load balancing / failover are supported.
 - The console shows only billing rates/tiers reported by each provider's model catalog; a zero rate is Free and missing data is Unknown. Catalogs are reused for three minutes, while manual refresh fetches upstream directly. Quota endpoints are never used to infer prices.
@@ -71,7 +72,7 @@ plugins:
 
 ### Option 3: Build from Source
 
-Requires Go 1.22+ and a C compiler (`CGO_ENABLED=1`), or use the bundled Docker build script (`golang:1.24` Debian glibc image):
+CPA v8.1.27's plugin host uses Go 1.26.10; Go dynamic plugins must be built with a matching toolchain. Use Go 1.26.10 and a C compiler (`CGO_ENABLED=1`), or the bundled Docker build script (`golang:1.26.10` Debian glibc image):
 
 ```bash
 git clone https://github.com/cxy2730/CLIProxyAPI-freetier2api-plugin.git
