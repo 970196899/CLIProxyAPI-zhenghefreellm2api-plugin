@@ -605,6 +605,9 @@ func TestConsoleLoadModelsButtonRefreshesUpstream(t *testing.T) {
 		`refreshModels(false);`,              // 按钮绑定到刷新入口
 		"从上游刷新失败：",                           // 上游错误原样呈现
 		"if (data && data.pending_probes) {", // 后台探测未结束时不重复强制拉取
+		`id="modelProbeStatus"`,               // 明确提示模型清单仍在加载
+		`aria-live="polite"`,                  // 异步状态更新对屏幕阅读器可见
+		"data.pending_probes > 0",             // 只在确有后台探测时显示提示
 	} {
 		if !strings.Contains(page, literal) {
 			t.Fatalf("console page missing model-refresh wiring (%s)", literal)

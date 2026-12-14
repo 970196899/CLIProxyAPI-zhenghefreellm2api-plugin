@@ -395,6 +395,13 @@
     api("GET", "/models").then(function (data) {
       if (!data) return;
       allModels = (data && data.models) || [];
+      var probeStatus = document.getElementById("modelProbeStatus");
+      if (probeStatus) {
+        probeStatus.hidden = !(data.pending_probes > 0);
+        probeStatus.textContent = data.pending_probes > 0
+          ? t("仍有 ") + data.pending_probes + t(" 个供应商正在探测模型，当前列表可能不完整。")
+          : "";
+      }
       // renderModels 负责计数文案，这里不再写一次（旧实现会把「可见 / 总数」
       // 覆盖成总数，筛选时计数看起来像没生效）。
       renderModels();
