@@ -14,7 +14,7 @@
       td.appendChild(span);
       return td;
     } },
-    { key: "credits", header: t("费用倍率"), cell: modelCreditsCell },
+    { key: "credits", header: t("计费信息"), cell: modelCreditsCell },
     { key: "context", header: t("上下文"), cell: function (m) {
       return el("td", m.context_length ? formatTokens(m.context_length) : "—");
     } },
@@ -111,7 +111,9 @@
       if (!filter) return true;
       var vendor = vendorLabel(m.vendor_id, m.realm);
       var bareID = String(m.id || "");
-      var text = (bareID + " " + String(m.name || "") + " " + String(m.alias || "") + " " + vendor).toLowerCase();
+      var billing = formatCredits(m.credits);
+      var text = (bareID + " " + String(m.name || "") + " " + String(m.alias || "") + " " +
+        vendor + " " + String(m.credits || "") + " " + billing).toLowerCase();
       return text.indexOf(filter) >= 0;
     });
 
@@ -174,7 +176,7 @@
       var th = el("th", null, "col-" + col.key);
       if (col.key === "credits") {
         th.className += " sortable";
-        th.title = t("点击按费用倍率排序（从低到高 / 从高到低 / 恢复默认）");
+        th.title = t("点击按计费倍率排序（从低到高 / 从高到低 / 恢复默认）");
         var wrap = el("span", null, "th-sort-wrap");
         wrap.appendChild(el("span", headerText));
         var arrows = el("span", null, "sort-arrows" + (creditsSortOrder ? " order-" + creditsSortOrder : ""));
@@ -237,25 +239,28 @@
     return cellWith(pill(vendor, vendorChipClass(model.vendor_id, vendor)));
   }
 
-  // formatCredits 归一化倍率样式为始终保留两位小数的 "0.50X"；剥除多余的 "credits" 字符，汉字（如 "免费" / "订阅"）保留。
+  // formatCredits 规范化上游计费信息；不把缺失值或无效数值伪装成免费。
   function formatCredits(raw) {
     var str = String(raw || "").trim();
-    if (!str) return "";
+    if (!str) return t("未知/上游未提供");
     var cleaned = str.replace(/\bcredits?\b/ig, "").replace(/^[xX]/, "").replace(/[xX]$/, "").trim();
-    var num = parseFloat(cleaned);
-    if (!isNaN(num) && isFinite(num) && /^[0-9]+(\.[0-9]+)?$/.test(cleaned) && num >= 0) {
+    if (/^[+-]?(?:nan|inf(?:inity)?)$/i.test(cleaned)) return t("未知/上游未提供");
+    if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(cleaned)) {
+      var num = Number(cleaned);
+      if (!isFinite(num) || num < 0) return t("未知/上游未提供");
+      if (num === 0) return t("免费");
       return num.toFixed(2) + "X";
     }
-    return str;
+    return t(str);
   }
 
-  // modelCreditsCell 显示上游给的额度/费用倍率（如 "0.08X"、"免费"）。
-  // 上游没提供时显示「—」：不猜值，避免把「未知」误导成「免费」。
+  // modelCreditsCell 显示上游给出的计费档位/倍率。缺失信息明确标未知，不推测价格。
   function modelCreditsCell(model) {
     var credits = formatCredits(model.credits);
-    if (!credits) return el("td", "—", "muted");
-    var cell = el("td", t(credits), "mono");
-    cell.title = t("上游计费倍率：") + t(credits);
+    var isFree = credits === t("免费");
+    var isUnknown = credits === t("未知/上游未提供");
+    var cell = el("td", credits, isFree ? "credit-free" : (isUnknown ? "credit-unknown" : "mono"));
+    cell.title = isUnknown ? t("上游未提供计费信息") : t("上游计费信息：") + credits;
     return cell;
   }
 

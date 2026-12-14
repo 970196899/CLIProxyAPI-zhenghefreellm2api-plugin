@@ -51,6 +51,22 @@ type Catalog struct {
 	probeMu sync.Mutex
 	probing map[string]chan struct{}
 	probeAt map[string]time.Time
+
+	// sweepMu protects shared catalog sweeps. Simultaneous callers with the
+	// same vendor set and refresh mode wait for one result instead of duplicating
+	// all upstream requests.
+	sweepMu  sync.Mutex
+	sweeps   map[string]*probeSweep
+	probeSem chan struct{}
+}
+
+type probeSweep struct {
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	complete bool
+	results  map[string][]pluginapi.ModelInfo
+	errs     map[string]error
 }
 
 // cachedVendor 是一个供应商的控制台回读缓存。
@@ -80,6 +96,8 @@ func NewCatalog(store *state.Store, registry *core.Registry) *Catalog {
 		cached:   map[string]cachedVendor{},
 		probing:  map[string]chan struct{}{},
 		probeAt:  map[string]time.Time{},
+		sweeps:   map[string]*probeSweep{},
+		probeSem: make(chan struct{}, modelSweepConcurrency),
 	}
 }
 
@@ -472,6 +490,9 @@ func (c *Catalog) Registered(vendorID string) []pluginapi.ModelInfo {
 }
 
 const (
+	// modelCatalogTTL is the default age limit for a successful upstream model
+	// catalog. Explicit user refreshes bypass it.
+	modelCatalogTTL = 3 * time.Minute
 	// modelProbeTTL 是补探测失败后的冷却时间：这段时间内不再重复打上游，
 	// 避免页面反复刷新把一次失败放大成上游压力。成功不设冷却。
 	modelProbeTTL = 30 * time.Second
@@ -480,11 +501,9 @@ const (
 	modelProbeWait = 3 * time.Second
 	// modelProbeTimeout 是补探测自身的上游调用上限。
 	modelProbeTimeout = 30 * time.Second
-	// modelProbeStaleTTL 是控制台清单的保鲜期。取 0 表示每次打开模型页都
-	// 向上游要一份当前目录：活动模型（如 Qoder 的 HungerG、WorkBuddy 的
-	// hy4-preview-f）到期后上游随时可能撤掉或停止放行，缓存一分钟都会让
-	// 列表与实际可用性对不上。失败重试仍受 modelProbeTTL 冷却约束。
-	modelProbeStaleTTL = 0 * time.Second
+	// modelProbeStaleTTL shares the catalog freshness window. Manual refresh
+	// bypasses this cache when an immediate upstream check is needed.
+	modelProbeStaleTTL = modelCatalogTTL
 )
 
 // EnsureModels 在缓存为空时为某供应商触发一次补探测（不等待完成）。
@@ -557,7 +576,15 @@ func (c *Catalog) ProbesRunning() int {
 func (c *Catalog) probeVendor(vendor core.Vendor, done chan struct{}, force bool) {
 	vendorID := vendor.ID()
 	ctx, cancel := context.WithTimeout(context.Background(), modelProbeTimeout)
-	models, errModels := c.probeModels(ctx, vendor, force)
+	var models []pluginapi.ModelInfo
+	var errModels error
+	select {
+	case c.probeSem <- struct{}{}:
+		models, errModels = c.probeModels(ctx, vendor, force)
+		<-c.probeSem
+	case <-ctx.Done():
+		errModels = ctx.Err()
+	}
 	cancel()
 
 	wrote := false
@@ -978,7 +1005,7 @@ const (
 	// 宿主启动时会先 static 再 register，控制台刷新也读同一份数据；没有这个
 	// 窗口，一次启动就把全部供应商的上游请求原样打两遍。窗口内直接复用缓存，
 	// 手动「读取模型清单」与后台强制刷新走 force 绕过。
-	modelSweepTTL = 3 * time.Minute
+	modelSweepTTL = modelCatalogTTL
 )
 
 // probeModels 调用供应商的模型探测。
@@ -1002,11 +1029,75 @@ func (c *Catalog) probeModels(ctx context.Context, vendor core.Vendor, force boo
 //   - TTL 内且缓存非空的供应商直接复用，不打上游（force 时忽略）；
 //   - 缓存写入在并发段内完成，因为 cacheProbed 要向供应商取倍率表。
 func (c *Catalog) probeVendors(ctx context.Context, vendors []core.Vendor, force bool) (map[string][]pluginapi.ModelInfo, map[string]error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key := probeSweepKey(vendors, force, hostbridge.CallbackID(ctx))
+
+	c.sweepMu.Lock()
+	flight := c.sweeps[key]
+	if flight == nil {
+		runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		flight = &probeSweep{done: make(chan struct{}), cancel: cancel}
+		c.sweeps[key] = flight
+		go c.runProbeSweep(runCtx, key, flight, vendors, force)
+	}
+	flight.waiters++
+	c.sweepMu.Unlock()
+
+	select {
+	case <-flight.done:
+		c.sweepMu.Lock()
+		flight.waiters--
+		c.sweepMu.Unlock()
+		return flight.results, flight.errs
+	case <-ctx.Done():
+		c.sweepMu.Lock()
+		flight.waiters--
+		if flight.waiters == 0 && !flight.complete {
+			flight.cancel()
+		}
+		c.sweepMu.Unlock()
+		errs := make(map[string]error, len(vendors))
+		for _, vendor := range vendors {
+			errs[vendor.ID()] = ctx.Err()
+		}
+		return nil, errs
+	}
+}
+
+func probeSweepKey(vendors []core.Vendor, force bool, callbackID string) string {
+	ids := make([]string, 0, len(vendors))
+	for _, vendor := range vendors {
+		ids = append(ids, vendor.ID())
+	}
+	sort.Strings(ids)
+	mode := "cached:"
+	if force {
+		mode = "forced:"
+	}
+	return mode + callbackID + "\x00" + strings.Join(ids, "\x00")
+}
+
+func (c *Catalog) runProbeSweep(ctx context.Context, key string, flight *probeSweep, vendors []core.Vendor, force bool) {
+	results, errs := c.probeVendorsUnshared(ctx, vendors, force)
+	c.sweepMu.Lock()
+	flight.results = results
+	flight.errs = errs
+	flight.complete = true
+	if c.sweeps[key] == flight {
+		delete(c.sweeps, key)
+	}
+	close(flight.done)
+	c.sweepMu.Unlock()
+	flight.cancel()
+}
+
+func (c *Catalog) probeVendorsUnshared(ctx context.Context, vendors []core.Vendor, force bool) (map[string][]pluginapi.ModelInfo, map[string]error) {
 	results := make(map[string][]pluginapi.ModelInfo, len(vendors))
 	errs := make(map[string]error)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, modelSweepConcurrency)
 
 	for _, vendor := range vendors {
 		vendor := vendor
@@ -1020,12 +1111,17 @@ func (c *Catalog) probeVendors(ctx context.Context, vendors []core.Vendor, force
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			probeCtx, cancel := context.WithTimeout(ctx, modelSweepVendorTimeout)
-			models, errModels := c.probeModels(probeCtx, vendor, force)
-			cancel()
+			var models []pluginapi.ModelInfo
+			var errModels error
+			select {
+			case c.probeSem <- struct{}{}:
+				probeCtx, cancel := context.WithTimeout(ctx, modelSweepVendorTimeout)
+				models, errModels = c.probeModels(probeCtx, vendor, force)
+				cancel()
+				<-c.probeSem
+			case <-ctx.Done():
+				errModels = ctx.Err()
+			}
 
 			mu.Lock()
 			if errModels != nil {

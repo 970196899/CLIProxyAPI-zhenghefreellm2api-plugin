@@ -16,7 +16,8 @@ If this project helps you, a Star would mean a lot.
 
 - Native integration with CLIProxyAPI's Anthropic `/v1/messages`, OpenAI `/v1/chat/completions`, and OpenAI `/v1/responses` endpoints without running a separate gateway service
 - Supports 14 free-tier provider instances across 8 vendor families (AutoClaw CN/Global and Raccoon included) with strict per-vendor credential isolation and no account cap
-- Dynamic model catalog discovery, custom model aliases, and cross-provider load balancing / failover
+- Every provider's model catalog is discovered from upstream; the plugin does not invent local models, and reports errors when upstream discovery fails. Manual refresh contacts upstream directly. Custom model aliases and cross-provider load balancing / failover are supported.
+- The console shows only billing rates/tiers reported by each provider's model catalog; a zero rate is Free and missing data is Unknown. Catalogs are reused for three minutes, while manual refresh fetches upstream directly. Quota endpoints are never used to infer prices.
 - Built-in single-page Web console for OAuth device login, localhost callback paste, API Key import, account aliases, batch enable/disable/delete, quota tracking, check-in, model toggling, and settings (the task center and log page were removed; logs live in the host UI)
 - Console account view is paged by provider (All / each vendor, with counts); rows are compact (~34px) so 11 accounts fit on one screen without scrolling. Actions are grouped by purpose, and buttons never shrink below their label on narrow screens
 - Request bodies pass through untouched: no prompt injection, replacement, or appending, and no rewriting of `system` / `tools` / sampling parameters
