@@ -443,7 +443,12 @@
   // 完全不同，藏进日志等于让用户自己猜。
   function refreshModels(quiet) {
     var btn = document.getElementById("btnLoadModels");
-    if (btn) btn.disabled = true;
+    var btnLabel = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.setAttribute("aria-busy", "true");
+      btn.textContent = t("正在读取模型清单…");
+    }
     modelsLoaded = true;        // 已手动刷新，不再触发首屏自动刷新
     stopModelsPoll();
     if (!quiet) banner("ok", t("正在从上游拉取模型清单…"), 0);
@@ -456,6 +461,11 @@
       return loadModels(false);
     }).catch(function (err) {
       if (!quiet) banner("err", t("从上游刷新失败：") + err.message, 10000);
-    }).then(function () { if (btn) btn.disabled = false; });
+    }).then(function () {
+      if (!btn) return;
+      btn.disabled = false;
+      btn.removeAttribute("aria-busy");
+      btn.textContent = btnLabel;
+    });
   }
 
