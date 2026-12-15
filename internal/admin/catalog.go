@@ -496,9 +496,6 @@ const (
 	// modelProbeTTL 是补探测失败后的冷却时间：这段时间内不再重复打上游，
 	// 避免页面反复刷新把一次失败放大成上游压力。成功不设冷却。
 	modelProbeTTL = 30 * time.Second
-	// modelProbeWait 是列表请求等待补探测的上限：超时先渲染已有缓存，
-	// 探测在后台继续跑完，下一次刷新即可看到。
-	modelProbeWait = 3 * time.Second
 	// modelProbeTimeout 是补探测自身的上游调用上限。
 	modelProbeTimeout = 30 * time.Second
 	// modelProbeStaleTTL shares the catalog freshness window. Manual refresh
