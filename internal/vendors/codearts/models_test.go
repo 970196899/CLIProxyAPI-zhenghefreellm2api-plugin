@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
@@ -402,6 +404,74 @@ func TestModelsFromCatalogRejectsFallback(t *testing.T) {
 	// 不再从写死的表里补数字。
 	if models[0].ContextWindow != 0 {
 		t.Fatalf("上下文应为未知 0，实际 %d", models[0].ContextWindow)
+	}
+}
+
+func TestFetchModelsFetchesCatalogsInParallel(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseRequests := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseRequests)
+	t.Cleanup(func() { hostbridge.Configure(nil) })
+
+	hostbridge.Configure(func(_ string, _ string, payload any) (json.RawMessage, error) {
+		raw, errMarshal := json.Marshal(payload)
+		if errMarshal != nil {
+			return nil, errMarshal
+		}
+		var request struct {
+			URL string `json:"url"`
+		}
+		if errUnmarshal := json.Unmarshal(raw, &request); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		started <- struct{}{}
+		<-release
+
+		body := `{"builtinModels":[{"model_id":"builtin-model"}]}`
+		if strings.Contains(request.URL, EpBenefitConfig) {
+			body = `{"error_code":"0000","result":{"models":[{"model_id":"benefit-model"}]}}`
+		}
+		return json.Marshal(map[string]any{
+			"StatusCode": 200,
+			"Body":       []byte(body),
+		})
+	})
+
+	type result struct {
+		models []Model
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		models, errFetch := FetchModels(context.Background(), &Credential{
+			AccessKeyID:     "AK",
+			SecretAccessKey: "SK",
+		})
+		done <- result{models: models, err: errFetch}
+	}()
+
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			releaseRequests()
+			t.Fatal("benefit and builtin catalog requests did not overlap")
+		}
+	}
+	releaseRequests()
+
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("FetchModels: %v", got.err)
+		}
+		if len(got.models) != 2 || got.models[0].ID != "builtin-model" || got.models[1].ID != "benefit-model" {
+			t.Fatalf("models = %+v, want builtin and benefit catalogs merged", got.models)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("FetchModels did not complete after both catalog requests returned")
 	}
 }
 

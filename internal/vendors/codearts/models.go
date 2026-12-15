@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"freetier2api-plugin/internal/core"
@@ -225,14 +226,29 @@ func FetchModels(ctx context.Context, cred *Credential) ([]Model, error) {
 		return nil, fmt.Errorf("CodeArts credential is required to list models")
 	}
 
-	// 福利通道清单只在有凭证时拉取：它是「哪些模型能走每日免费额度」的唯一判据。
-	benefitModels, errBenefit := FetchBenefitModels(ctx, cred)
+	// 两条目录互不依赖：福利清单只补充可免费调用的模型，内置目录是主模型清单。
+	// 并行请求可避免总耗时变成两次上游延迟之和。
+	var (
+		benefitModels []Model
+		errBenefit    error
+		body          []byte
+		errFetch      error
+	)
+	var waitGroup sync.WaitGroup
+	waitGroup.Add(2)
+	go func() {
+		defer waitGroup.Done()
+		benefitModels, errBenefit = FetchBenefitModels(ctx, cred)
+	}()
+	go func() {
+		defer waitGroup.Done()
+		body, errFetch = fetchBuiltinCatalog(ctx, cred)
+	}()
+	waitGroup.Wait()
 	if errBenefit != nil {
 		logger.Debug("codearts：拉取福利模型清单失败：%v", errBenefit)
 		benefitModels = nil
 	}
-
-	body, errFetch := fetchBuiltinCatalog(ctx, cred)
 	return modelsFromCatalog(body, errFetch, benefitModels)
 }
 
