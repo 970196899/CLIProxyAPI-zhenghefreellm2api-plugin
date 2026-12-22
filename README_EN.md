@@ -16,7 +16,7 @@ If this project helps you, a Star would mean a lot.
 
 - Native integration with CLIProxyAPI's Anthropic `/v1/messages`, OpenAI `/v1/chat/completions`, and OpenAI `/v1/responses` endpoints without running a separate gateway service
 - CPA plugin ABI/API contract synced to v8.1.27 (Schema 13), with registration negotiation for older host schemas
-- Supports 14 free-tier provider instances across 8 vendor families (AutoClaw CN/Global and Raccoon included) with strict per-vendor credential isolation and no account cap
+- Supports 15 free-tier provider instances across 9 vendor families (AutoClaw CN/Global and Raccoon included) with strict per-vendor credential isolation and no account cap
 - Every provider's model catalog is discovered from upstream; the plugin does not invent local models, and reports errors when upstream discovery fails. Manual refresh contacts upstream directly. Custom model aliases and cross-provider load balancing / failover are supported.
 - The console shows only billing rates/tiers reported by each provider's model catalog; a zero rate is Free and missing data is Unknown. Catalogs are reused for three minutes, while manual refresh fetches upstream directly. Quota endpoints are never used to infer prices.
 - Built-in single-page Web console for OAuth device login, localhost callback paste, API Key import, account aliases, batch enable/disable/delete, quota tracking, check-in, model toggling, and settings (the task center and log page were removed; logs live in the host UI)
