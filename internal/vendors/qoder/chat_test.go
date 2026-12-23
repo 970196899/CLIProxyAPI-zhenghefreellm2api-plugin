@@ -48,6 +48,53 @@ func TestReadQoderResponseBodyAllowsNormalResponse(t *testing.T) {
 	}
 }
 
+func TestDecodeChatRequestMaxTokens(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		want    int
+		wantErr bool
+	}{
+		{name: "current field", body: `{"max_completion_tokens":256}`, want: 256},
+		{name: "legacy field", body: `{"max_tokens":128}`, want: 128},
+		{name: "current field takes precedence", body: `{"max_completion_tokens":256,"max_tokens":128}`, want: 256},
+		{name: "zero selects provider default", body: `{"max_completion_tokens":0,"max_tokens":128}`, want: 0},
+		{name: "fraction rejected", body: `{"max_completion_tokens":1.5}`, wantErr: true},
+		{name: "string rejected", body: `{"max_tokens":"128"}`, wantErr: true},
+		{name: "negative rejected", body: `{"max_tokens":-1}`, wantErr: true},
+		{name: "legacy zero", body: `{"max_tokens":0}`, want: 0},
+		{name: "current upper bound", body: `{"max_completion_tokens":2147483647}`, want: 2147483647},
+		{name: "legacy upper bound", body: `{"max_tokens":2147483647}`, want: 2147483647},
+		{name: "current overflow", body: `{"max_completion_tokens":2147483648,"max_tokens":1}`, wantErr: true},
+		{name: "legacy overflow", body: `{"max_tokens":2147483648}`, wantErr: true},
+		{name: "current negative", body: `{"max_completion_tokens":-1}`, wantErr: true},
+		{name: "legacy fraction", body: `{"max_tokens":1.5}`, wantErr: true},
+		{name: "current string", body: `{"max_completion_tokens":"128"}`, wantErr: true},
+		{name: "current boolean", body: `{"max_completion_tokens":true}`, wantErr: true},
+		{name: "legacy boolean", body: `{"max_tokens":false}`, wantErr: true},
+		{name: "current null", body: `{"max_completion_tokens":null}`, wantErr: true},
+		{name: "legacy null", body: `{"max_tokens":null}`, wantErr: true},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			request, errDecode := decodeChatRequest([]byte(testCase.body))
+			if testCase.wantErr {
+				if errDecode == nil {
+					t.Fatal("expected invalid token limit to be rejected")
+				}
+				return
+			}
+			if errDecode != nil {
+				t.Fatalf("decode chat request: %v", errDecode)
+			}
+			if request.MaxTokens != testCase.want {
+				t.Fatalf("MaxTokens = %d, want %d", request.MaxTokens, testCase.want)
+			}
+		})
+	}
+}
+
 func TestMergeToolCallDeltas(t *testing.T) {
 	delta1 := []interface{}{
 		map[string]interface{}{

@@ -7,6 +7,7 @@ package admin
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -53,6 +54,23 @@ type Catalog struct {
 	probeMu sync.Mutex
 	probing map[string]chan struct{}
 	probeAt map[string]time.Time
+
+	// sweepMu protects shared catalog sweeps. Simultaneous callers with the
+	// same vendor set and refresh mode wait for one result instead of duplicating
+	// all upstream requests.
+	sweepMu  sync.Mutex
+	sweeps   map[string]*probeSweep
+	probeSem chan struct{}
+}
+
+type probeSweep struct {
+	done      chan struct{}
+	cancel    context.CancelFunc
+	waiters   int
+	complete  bool
+	results   map[string][]pluginapi.ModelInfo
+	errs      map[string]error
+	anyPurged bool
 }
 
 // cachedVendor 是一个供应商的控制台回读缓存。
@@ -85,6 +103,8 @@ func NewCatalog(store *state.Store, registry *core.Registry) *Catalog {
 		probeSeq: map[string]uint64{},
 		probing:  map[string]chan struct{}{},
 		probeAt:  map[string]time.Time{},
+		sweeps:   map[string]*probeSweep{},
+		probeSem: make(chan struct{}, modelSweepConcurrency),
 	}
 }
 
@@ -376,10 +396,9 @@ func (c *Catalog) cacheProbed(vendorID string, models []pluginapi.ModelInfo) boo
 
 // cacheProbedOutcome 将单次探测原子返回的 ModelProbeOutcome 写入内存缓存。
 //
-// 当 Models 非空时正常更新缓存与倍率；当 Models 为空但 Expired 非空时，仅从
-// c.cached[vendorID] 中精准移除匹配 Expired 的条目（不误删同供应商其他模型），
-// 并通过 purged=true 通知落盘路径允许将缩减乃至清空后的清单同步写入 state.json；
-// 当 Models 与 Expired 均为空时严格保持原有空回包保护逻辑。
+// 当 Models 非空时正常更新缓存与倍率；非完整结果仅从缓存精准移除 Expired；
+// 完整成功且 Models 为空时清除旧目录，并同步 state.json；空回包无过期确认时
+// 严格保持旧目录保护。
 func (c *Catalog) cacheProbedOutcome(vendorID string, outcome core.ModelProbeOutcome) (wrote bool, purged bool) {
 	wrote, purged, _ = c.cacheProbedOutcomeWithGen(vendorID, outcome, 0)
 	return wrote, purged
@@ -391,6 +410,23 @@ func (c *Catalog) cacheProbedOutcome(vendorID string, outcome core.ModelProbeOut
 // 防止早发起但晚返回的并发探测用旧清单覆盖更新后的缓存与 state.json。
 func (c *Catalog) cacheProbedOutcomeWithGen(vendorID string, outcome core.ModelProbeOutcome, gen uint64) (wrote bool, purged bool, stale bool) {
 	if len(outcome.Models) == 0 {
+		if outcome.Complete && len(outcome.Expired) > 0 {
+			c.mu.Lock()
+			previous, exists := c.cached[vendorID]
+			if gen > 0 && gen < previous.probeGen {
+				c.mu.Unlock()
+				logger.Debug("模型：%s 忽略陈旧的完整空目录探测代次 %d", vendorID, gen)
+				return false, false, true
+			}
+			nextGen := previous.probeGen
+			if gen > nextGen {
+				nextGen = gen
+			}
+			changed := exists && (len(previous.models) > 0 || len(previous.credits) > 0)
+			c.cached[vendorID] = cachedVendor{fetchedAt: time.Now(), probeGen: nextGen}
+			c.mu.Unlock()
+			return changed, changed, false
+		}
 		if len(outcome.Expired) == 0 {
 			logger.Info("模型：%s 探测返回 0 个模型，保留已缓存的 %d 个",
 				vendorID, len(c.Registered(vendorID)))
@@ -501,7 +537,7 @@ func (c *Catalog) cacheFresh(vendorID string, ttl time.Duration) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	entry := c.cached[vendorID]
-	if len(entry.models) == 0 || entry.fetchedAt.IsZero() {
+	if entry.fetchedAt.IsZero() {
 		return false
 	}
 	return time.Since(entry.fetchedAt) < ttl
@@ -572,8 +608,17 @@ func equalCachedModels(a, b []core.CachedModel) bool {
 	}
 	for _, item := range b {
 		prev, ok := index[key{item.VendorID, item.ID}]
-		if !ok || prev.Name != item.Name || prev.ContextLength != item.ContextLength ||
-			prev.MaxOutputTokens != item.MaxOutputTokens || prev.Credits != item.Credits {
+		if !ok || prev.Name != item.Name || prev.Description != item.Description ||
+			prev.Realm != item.Realm || prev.ContextLength != item.ContextLength ||
+			prev.MaxOutputTokens != item.MaxOutputTokens ||
+			!slices.Equal(prev.Efforts, item.Efforts) ||
+			prev.DefaultEffort != item.DefaultEffort ||
+			prev.DynamicAllowed != item.DynamicAllowed ||
+			prev.SupportsImages != item.SupportsImages ||
+			prev.SupportsTool != item.SupportsTool ||
+			prev.CanDisableThink != item.CanDisableThink ||
+			prev.OnlyReasoning != item.OnlyReasoning ||
+			prev.Credits != item.Credits {
 			return false
 		}
 	}
@@ -588,19 +633,17 @@ func (c *Catalog) Registered(vendorID string) []pluginapi.ModelInfo {
 }
 
 const (
+	// modelCatalogTTL is the default age limit for a successful upstream model
+	// catalog. Explicit user refreshes bypass it.
+	modelCatalogTTL = 3 * time.Minute
 	// modelProbeTTL 是补探测失败后的冷却时间：这段时间内不再重复打上游，
 	// 避免页面反复刷新把一次失败放大成上游压力。成功不设冷却。
 	modelProbeTTL = 30 * time.Second
-	// modelProbeWait 是列表请求等待补探测的上限：超时先渲染已有缓存，
-	// 探测在后台继续跑完，下一次刷新即可看到。
-	modelProbeWait = 3 * time.Second
 	// modelProbeTimeout 是补探测自身的上游调用上限。
 	modelProbeTimeout = 30 * time.Second
-	// modelProbeStaleTTL 是控制台清单的保鲜期。取 0 表示每次打开模型页都
-	// 向上游要一份当前目录：活动模型（如 Qoder 的 HungerG、WorkBuddy 的
-	// hy4-preview-f）到期后上游随时可能撤掉或停止放行，缓存一分钟都会让
-	// 列表与实际可用性对不上。失败重试仍受 modelProbeTTL 冷却约束。
-	modelProbeStaleTTL = 0 * time.Second
+	// modelProbeStaleTTL shares the catalog freshness window. Manual refresh
+	// bypasses this cache when an immediate upstream check is needed.
+	modelProbeStaleTTL = modelCatalogTTL
 )
 
 // EnsureModels 在缓存为空时为某供应商触发一次补探测（不等待完成）。
@@ -677,7 +720,15 @@ func (c *Catalog) probeVendor(vendor core.Vendor, done chan struct{}, force bool
 	vendorID := vendor.ID()
 	gen := c.nextProbeGen(vendorID)
 	ctx, cancel := context.WithTimeout(context.Background(), modelProbeTimeout)
-	outcome, errModels := c.probeModels(ctx, vendor, force)
+	var outcome core.ModelProbeOutcome
+	var errModels error
+	select {
+	case c.probeSem <- struct{}{}:
+		outcome, errModels = c.probeModels(ctx, vendor, force)
+		<-c.probeSem
+	case <-ctx.Done():
+		errModels = ctx.Err()
+	}
 	cancel()
 
 	var wrote, stale bool
@@ -732,13 +783,15 @@ func (c *Catalog) LoadCachedState(cached []core.CachedModel) {
 		// 手工拼 ModelInfo 会漏掉 SupportedInputModalities / SupportedParameters，
 		// 重启后到下一轮探测成功前，控制台会显示成「不支持」。
 		model := core.ModelInfoToPluginAPI(vendorID, core.ModelDescriptor{
-			ID:              item.ID,
-			Name:            item.Name,
-			Description:     item.Description,
-			ContextLength:   item.ContextLength,
-			MaxOutputTokens: item.MaxOutputTokens,
-			SupportsImages:  item.SupportsImages,
-			SupportsTools:   item.SupportsTool,
+			ID:                 item.ID,
+			Name:               item.Name,
+			Description:        item.Description,
+			ContextLength:      item.ContextLength,
+			MaxOutputTokens:    item.MaxOutputTokens,
+			DynamicAllowed:     item.DynamicAllowed,
+			SupportsImages:     item.SupportsImages,
+			SupportsTools:      item.SupportsTool,
+			CanDisableThinking: item.CanDisableThink,
 		})
 		model.Thinking = thinkingFromCached(item)
 		entry.models = append(entry.models, model)
@@ -785,7 +838,11 @@ func (c *Catalog) CachedState() []core.CachedModel {
 			}
 			if model.Thinking != nil {
 				cachedModel.Efforts = append([]string(nil), model.Thinking.Levels...)
-				cachedModel.DefaultEffort = model.Thinking.Levels[0]
+				cachedModel.DynamicAllowed = model.Thinking.DynamicAllowed
+				cachedModel.CanDisableThink = model.Thinking.ZeroAllowed
+				if len(model.Thinking.Levels) > 0 {
+					cachedModel.DefaultEffort = model.Thinking.Levels[0]
+				}
 			}
 			cachedModel.SupportsImages = core.ModelSupportsImages(model)
 			cachedModel.SupportsTool = core.ModelSupportsTools(model)
@@ -835,10 +892,14 @@ func cachedForVendor(cached []core.CachedModel, vendorID string) []core.CachedMo
 }
 
 func thinkingFromCached(item core.CachedModel) *pluginapi.ThinkingSupport {
-	if len(item.Efforts) == 0 && item.DefaultEffort == "" {
+	if len(item.Efforts) == 0 && item.DefaultEffort == "" && !item.DynamicAllowed && !item.CanDisableThink {
 		return nil
 	}
-	return &pluginapi.ThinkingSupport{Levels: append([]string(nil), item.Efforts...), DynamicAllowed: item.DefaultEffort != ""}
+	return &pluginapi.ThinkingSupport{
+		Levels:         append([]string(nil), item.Efforts...),
+		DynamicAllowed: item.DynamicAllowed || item.DefaultEffort != "",
+		ZeroAllowed:    item.CanDisableThink,
+	}
 }
 
 // aliasScopedKey 是别名表的键：<vendorID>:<官方模型 ID>。
@@ -1097,7 +1158,7 @@ const (
 	// 宿主启动时会先 static 再 register，控制台刷新也读同一份数据；没有这个
 	// 窗口，一次启动就把全部供应商的上游请求原样打两遍。窗口内直接复用缓存，
 	// 手动「读取模型清单」与后台强制刷新走 force 绕过。
-	modelSweepTTL = 3 * time.Minute
+	modelSweepTTL = modelCatalogTTL
 )
 
 // probeModels 调用供应商的模型探测，返回单次原子结果 ModelProbeOutcome。
@@ -1130,6 +1191,77 @@ func (c *Catalog) probeVendors(ctx context.Context, vendors []core.Vendor, force
 }
 
 func (c *Catalog) probeVendorsWithPurge(ctx context.Context, vendors []core.Vendor, force bool) (map[string][]pluginapi.ModelInfo, map[string]error, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key := probeSweepKey(vendors, force, hostbridge.CallbackID(ctx))
+
+	c.sweepMu.Lock()
+	flight := c.sweeps[key]
+	if flight == nil {
+		runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		flight = &probeSweep{done: make(chan struct{}), cancel: cancel}
+		c.sweeps[key] = flight
+		go c.runProbeSweep(runCtx, key, flight, vendors, force)
+	}
+	flight.waiters++
+	c.sweepMu.Unlock()
+
+	select {
+	case <-flight.done:
+		c.sweepMu.Lock()
+		flight.waiters--
+		c.sweepMu.Unlock()
+		return flight.results, flight.errs, flight.anyPurged
+	case <-ctx.Done():
+		c.sweepMu.Lock()
+		flight.waiters--
+		if flight.waiters == 0 && !flight.complete {
+			flight.cancel()
+		}
+		c.sweepMu.Unlock()
+		results := make(map[string][]pluginapi.ModelInfo, len(vendors))
+		errs := make(map[string]error, len(vendors))
+		for _, vendor := range vendors {
+			vendorID := vendor.ID()
+			errs[vendorID] = ctx.Err()
+			if cached := c.Registered(vendorID); len(cached) > 0 {
+				results[vendorID] = cached
+			}
+		}
+		return results, errs, false
+	}
+}
+
+func probeSweepKey(vendors []core.Vendor, force bool, callbackID string) string {
+	ids := make([]string, 0, len(vendors))
+	for _, vendor := range vendors {
+		ids = append(ids, vendor.ID())
+	}
+	sort.Strings(ids)
+	mode := "cached:"
+	if force {
+		mode = "forced:"
+	}
+	return mode + callbackID + "\x00" + strings.Join(ids, "\x00")
+}
+
+func (c *Catalog) runProbeSweep(ctx context.Context, key string, flight *probeSweep, vendors []core.Vendor, force bool) {
+	results, errs, anyPurged := c.probeVendorsUnshared(ctx, vendors, force)
+	c.sweepMu.Lock()
+	flight.results = results
+	flight.errs = errs
+	flight.anyPurged = anyPurged
+	flight.complete = true
+	if c.sweeps[key] == flight {
+		delete(c.sweeps, key)
+	}
+	close(flight.done)
+	c.sweepMu.Unlock()
+	flight.cancel()
+}
+
+func (c *Catalog) probeVendorsUnshared(ctx context.Context, vendors []core.Vendor, force bool) (map[string][]pluginapi.ModelInfo, map[string]error, bool) {
 	results := make(map[string][]pluginapi.ModelInfo, len(vendors))
 	errs := make(map[string]error)
 	var (
@@ -1137,7 +1269,6 @@ func (c *Catalog) probeVendorsWithPurge(ctx context.Context, vendors []core.Vend
 		wg        sync.WaitGroup
 		anyPurged bool
 	)
-	sem := make(chan struct{}, modelSweepConcurrency)
 
 	for _, vendor := range vendors {
 		vendor := vendor
@@ -1151,13 +1282,19 @@ func (c *Catalog) probeVendorsWithPurge(ctx context.Context, vendors []core.Vend
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			gen := c.nextProbeGen(vendorID)
-			probeCtx, cancel := context.WithTimeout(ctx, modelSweepVendorTimeout)
-			outcome, errModels := c.probeModels(probeCtx, vendor, force)
-			cancel()
+			var outcome core.ModelProbeOutcome
+			var errModels error
+			var gen uint64
+			select {
+			case c.probeSem <- struct{}{}:
+				gen = c.nextProbeGen(vendorID)
+				probeCtx, cancel := context.WithTimeout(ctx, modelSweepVendorTimeout)
+				outcome, errModels = c.probeModels(probeCtx, vendor, force)
+				cancel()
+				<-c.probeSem
+			case <-ctx.Done():
+				errModels = ctx.Err()
+			}
 
 			var purged, stale bool
 			if len(outcome.Models) > 0 || len(outcome.Expired) > 0 {

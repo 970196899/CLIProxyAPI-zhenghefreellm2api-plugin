@@ -93,20 +93,30 @@ func (v *adapter) Match(fileName, provider string, raw map[string]any) bool {
 
 // StaticModels 返回 Cline 的模型清单（上游接口无需认证）。
 func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	return v.probeModels(ctx, false)
+}
+
+func (v *adapter) probeModels(ctx context.Context, force bool) ([]pluginapi.ModelInfo, error) {
 	ctx = catalog.WithStore(ctx, catalog.ForStateDir(v.Env.ResolvedStateDir()))
 	models, errModels := FetchModels(ctx, v.baseURL)
 	if errModels != nil {
-		// 探测失败退回上次成功落盘的快照；凭证失效/限权这类确定结论必须
-		// 原样返回空清单，让宿主淘汰坏凭证。没有快照也返回空，不编造模型。
+		if force {
+			return nil, errModels
+		}
+		// 确定性错误不回退，瞬时错误才读取当前 StateDir 快照。
 		logger.Debug("cline：拉取模型列表失败：%v", errModels)
 		models = nil
 		if !core.IsDefinitiveFailure(errModels) {
-			if !catalog.FromContext(ctx).Load(catalogVendor, &models) {
-				models = nil
-			}
+			_ = catalog.FromContext(ctx).Load(catalogVendor, &models)
 		}
 	}
 	return v.modelsToPluginAPI(models), nil
+}
+
+// RefreshModels implements core.ModelRefresher. The Cline catalog endpoint is
+// fetched directly and has no local fallback.
+func (v *adapter) RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	return v.probeModels(ctx, true)
 }
 
 // modelsToPluginAPI 把上游模型条目转成宿主契约类型。

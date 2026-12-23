@@ -58,15 +58,21 @@ func TestProbeModelsForcePrefersRefresher(t *testing.T) {
 	}
 }
 
-// TestEnsureModelsAlwaysRefreshes 验证控制台清单实时性：保鲜期为 0，每次
-// 打开模型页都重新向上游要一份目录（失败重试另有冷却）。
-func TestEnsureModelsRefreshesStaleCache(t *testing.T) {
+// TestEnsureModelsRespectsFreshnessTTL verifies that the page reuses a fresh
+// catalog and refreshes it once the cache has expired.
+func TestEnsureModelsRespectsFreshnessTTL(t *testing.T) {
 	vendor := &refreshingVendor{
 		fakeVendor: fakeVendor{Meta: core.Meta{VendorID: "workbuddycn", VendorName: "WB", VendorRegion: "cn"}},
 		models:     []pluginapi.ModelInfo{{ID: "hy4flash-free"}},
 	}
 	catalog := newIsolatedTestCatalog(t, nil)
 	catalog.CacheProbedModels("workbuddycn", vendor.models)
+
+	catalog.EnsureModels(vendor)
+	if got := vendor.refreshCalls.Load(); got != 0 {
+		t.Fatalf("fresh cache should not refresh upstream, got %d calls", got)
+	}
+
 	catalog.mu.Lock()
 	entry := catalog.cached["workbuddycn"]
 	entry.fetchedAt = time.Now().Add(-modelProbeStaleTTL - time.Minute)
@@ -80,15 +86,13 @@ func TestEnsureModelsRefreshesStaleCache(t *testing.T) {
 	if vendor.refreshCalls.Load() == 0 {
 		t.Fatal("缓存过期后 EnsureModels 应触发 RefreshModels")
 	}
-
-	// 保鲜期为 0：再次打开页面应再次探测。
 	before := vendor.refreshCalls.Load()
 	catalog.EnsureModels(vendor)
 	if !catalog.WaitProbes(2 * time.Second) {
 		t.Fatal("二次补探测未在超时内完成")
 	}
-	if vendor.refreshCalls.Load() == before {
-		t.Fatalf("保鲜期为 0 时应每次重新探测：before=%d after=%d", before, vendor.refreshCalls.Load())
+	if got := vendor.refreshCalls.Load(); got != before {
+		t.Fatalf("3-minute fresh cache should reuse the last refresh, before=%d after=%d", before, got)
 	}
 }
 
@@ -197,10 +201,10 @@ func (v *failingRefreshVendor) RefreshModels(ctx context.Context) ([]pluginapi.M
 	return v.StaticModels(ctx)
 }
 
-// TestEnsureModelsFailureCooldownRespects30s 锁定保鲜期 0s 与失败冷却 30s 硬数值。
+// TestEnsureModelsFailureCooldownRespects30s 锁定成功缓存 3m 与失败冷却 30s 硬数值。
 func TestEnsureModelsFailureCooldownRespects30s(t *testing.T) {
-	if modelProbeStaleTTL != 0 {
-		t.Fatalf("modelProbeStaleTTL = %v; want 0", modelProbeStaleTTL)
+	if modelProbeStaleTTL != 3*time.Minute {
+		t.Fatalf("modelProbeStaleTTL = %v; want 3m", modelProbeStaleTTL)
 	}
 	if modelProbeTTL != 30*time.Second {
 		t.Fatalf("modelProbeTTL = %v; want 30s", modelProbeTTL)

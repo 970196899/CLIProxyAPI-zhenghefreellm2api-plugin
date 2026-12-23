@@ -610,9 +610,18 @@ func TestConsoleLoadModelsButtonRefreshesUpstream(t *testing.T) {
 	page := Page("/plugins/zhenghefreellm")
 
 	for _, literal := range []string{
-		`api("POST", "/models/refresh"`, // 真正触发上游拉取
-		`refreshModels(false);`,         // 按钮绑定到刷新入口
-		"从上游刷新失败：",                      // 上游错误原样呈现
+		`api("POST", "/models/refresh"`,        // 真正触发上游拉取
+		`refreshModels(false);`,                // 按钮绑定到刷新入口
+		"从上游刷新失败：",                             // 上游错误原样呈现
+		"if (data && data.pending_probes) {",   // 后台探测未结束时不重复强制拉取
+		`id="modelProbeStatus"`,                // 明确提示模型清单仍在加载
+		`aria-live="polite"`,                   // 异步状态更新对屏幕阅读器可见
+		"data.pending_probes > 0",              // 只在确有后台探测时显示提示
+		"function scheduleModelsPoll()",        // 探测超出首轮等待后仍会继续更新状态
+		"Math.min(modelsPollDelay * 2, 30000)", // 轮询退避并限制频率
+		`setAttribute("aria-busy", "true")`,    // 手动刷新时显示忙碌状态
+		`t("正在读取模型清单…")`,                       // 按钮状态有明确文案
+		"model-empty-state",                    // 空目录与筛选无结果有独立布局
 	} {
 		if !strings.Contains(page, literal) {
 			t.Fatalf("console page missing model-refresh wiring (%s)", literal)
@@ -623,8 +632,112 @@ func TestConsoleLoadModelsButtonRefreshesUpstream(t *testing.T) {
 	}
 }
 
+func TestConsoleModelProbePollingUntilComplete(t *testing.T) {
+	page := Page("/plugins/zhenghefreellm")
+	start := strings.Index(page, "var modelsLoaded =")
+	refreshStart := strings.Index(page, "function refreshModels(quiet)")
+	end := -1
+	if refreshStart >= 0 {
+		closing := strings.Index(page[refreshStart:], "\n  }\n")
+		if closing >= 0 {
+			end = refreshStart + closing + len("\n  }\n")
+		}
+	}
+	if start < 0 || end <= start {
+		t.Fatalf("未找到模型轮询与手动刷新脚本：start=%d refreshStart=%d end=%d", start, refreshStart, end)
+	}
+	runConsoleBehavior(t, `
+const assert = require("node:assert/strict");
+const status = {hidden: true, textContent: ""};
+const button = {textContent: "读取模型清单", disabled: false, setAttribute(){}, removeAttribute(){}};
+const document = {getElementById(id) { if (id === "modelProbeStatus") return status; if (id === "btnLoadModels") return button; return null; }};
+const timers = new Map();
+let calls = 0, allModels = [], timerID = 0;
+const banners = [];
+const t = text => text;
+const renderModels = () => {};
+const banner = (kind, message) => banners.push([kind, message]);
+function setTimeout(fn) { timers.set(++timerID, fn); return timerID; }
+function clearTimeout(id) { timers.delete(id); }
+const transient = Object.assign(new Error("HTTP 503"), {status: 503});
+const responses = [
+  ["GET", "/models", {pending_probes: 2}],
+  ["GET", "/models", transient],
+  ["GET", "/models", {pending_probes: 2}],
+  ["GET", "/models", {pending_probes: 1}],
+  ["GET", "/models", {models: [{id: "fresh"}]}],
+  ["GET", "/models", {pending_probes: 2}],
+  ["POST", "/models/refresh", transient],
+  ["GET", "/models", {models: [{id: "fresh"}]}]
+];
+function api(method, path) {
+  assert.ok(calls < responses.length, "unexpected request after completion");
+  const [expectedMethod, expectedPath, response] = responses[calls++];
+  assert.equal(method, expectedMethod);
+  assert.equal(path, expectedPath);
+  return response instanceof Error ? Promise.reject(response) : Promise.resolve(response);
+}
+`+page[start:end]+`
+(async () => {
+  loadModels(true);
+  await new Promise(setImmediate);
+  assert.equal(status.hidden, false);
+  assert.match(status.textContent, /仍有 2 个供应商正在探测模型/);
+  assert.equal(timers.size, 1);
+  let [id, poll] = timers.entries().next().value;
+  timers.delete(id);
+  poll();
+  await new Promise(setImmediate);
+  assert.equal(status.hidden, false, "transient GET failure must retain the pending status");
+  assert.equal(timers.size, 1, "transient GET failure must schedule another poll");
+  assert.equal(banners.length, 1, "transient poll failure must still be reported");
+  [id, poll] = timers.entries().next().value;
+  timers.delete(id);
+  poll();
+  for (const count of [2, 1]) {
+    await new Promise(setImmediate);
+    assert.equal(status.hidden, false);
+    assert.match(status.textContent, new RegExp("仍有 " + count + " 个供应商正在探测模型"));
+    assert.equal(timers.size, 1);
+    [id, poll] = timers.entries().next().value;
+    timers.delete(id);
+    poll();
+  }
+  await new Promise(setImmediate);
+  assert.equal(calls, 5);
+  assert.equal(allModels[0].id, "fresh");
+  assert.equal(status.hidden, true);
+  assert.equal(status.textContent, "");
+  assert.equal(timers.size, 0);
+  assert.equal(modelsPollTimer, null);
+  assert.equal(modelsPollDelay, 3000);
+
+  // pending 后用户手动刷新；POST 失败不得永久中断进度轮询。
+  loadModels(false);
+  await new Promise(setImmediate);
+  assert.equal(status.hidden, false);
+  assert.equal(timers.size, 1);
+  refreshModels(false);
+  assert.equal(timers.size, 0, "manual refresh temporarily owns the next request");
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(button.disabled, false);
+  assert.equal(banners.length, 3);
+  assert.equal(timers.size, 1, "failed manual refresh must resume pending polling");
+  [id, poll] = timers.entries().next().value;
+  timers.delete(id);
+  poll();
+  await new Promise(setImmediate);
+  assert.equal(calls, 8);
+  assert.equal(status.hidden, true);
+  assert.equal(status.textContent, "");
+  assert.equal(timers.size, 0);
+})().catch(err => { console.error(err); process.exitCode = 1; });
+`)
+}
+
 // TestConsoleModelTableMergesIDAndCredits 锁定模型表的列重构：
-// 「模型 ID」与「别名」合并为一列，原「别名」位置改为「费用倍率」。
+// 「模型 ID」与「别名」合并为一列，原「别名」位置改为「计费信息」。
 func TestConsoleModelTableMergesIDAndCredits(t *testing.T) {
 	page := Page("/plugins/zhenghefreellm")
 
@@ -634,7 +747,20 @@ func TestConsoleModelTableMergesIDAndCredits(t *testing.T) {
 		"modelCreditsCell", // 费用倍率列
 		"model.credits",    // 读后端下发的 credits
 		`"模型 ID"`,
-		`"费用倍率"`,
+		`"计费信息"`,
+		`if (num === 0) return t("免费")`,
+		`t("未知/上游未提供")`,
+		`"credit-free"`,
+		`"credit-unknown"`,
+		`String(m.credits || "")`,
+		`id="modelVendorFilter"`,
+		`id="modelSelectionCount"`,
+		"function renderModelVendorFilter()",
+		`aria-pressed`,
+		"function syncModelActions()",
+		`button.disabled = count === 0`,
+		`.model-toolbar {`,
+		`.model-vendor-tab.is-active`,
 		`"✎"`,              // 铅笔图标（字面量，不引入 SVG/innerHTML）
 		"creditsSortOrder", // 倍率列点击排序
 		"modelCreditValue", // 倍率值解析（无倍率沉底）

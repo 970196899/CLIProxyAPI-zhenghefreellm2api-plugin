@@ -1,6 +1,6 @@
 # Zhenghe FreeLLM 2API Plugin
 
-[![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat&logo=go)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.26.10-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![CLIProxyAPI](https://img.shields.io/badge/CLIProxyAPI-Plugin-2496ED?style=flat)](https://github.com/router-for-me/CLIProxyAPI)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
@@ -19,8 +19,10 @@ Root-cause analysis (see upstream PR #2): linux/amd64 builds from **v0.1.60–v0
 ## Features
 
 - Native integration with CLIProxyAPI's Anthropic `/v1/messages`, OpenAI `/v1/chat/completions`, and OpenAI `/v1/responses` endpoints without running a separate gateway service
-- Supports 14 free-tier provider instances across 8 vendor families (AutoClaw CN/Global and Raccoon included) with strict per-vendor credential isolation and no account cap
-- Dynamic model catalog discovery, custom model aliases, and cross-provider load balancing / failover
+- CPA plugin ABI/API contract synced to v8.1.27 (Schema 13), with registration negotiation for older host schemas
+- Supports 15 free-tier provider instances across 9 vendor families (AutoClaw CN/Global and Raccoon included) with strict per-vendor credential isolation and no account cap
+- Providers discover models upstream. On a temporary failure, normal reads can use the last successful snapshot where supported. Manual refresh never presents a previous snapshot as a new result. The console shows how many providers are still loading and updates the list when they finish. Custom aliases and cross-provider load balancing / failover are supported.
+- The console shows only billing rates/tiers reported by each provider's model catalog; a zero rate is Free and missing data is Unknown. Catalogs are reused for three minutes, while manual refresh fetches upstream directly. Quota endpoints are never used to infer prices.
 - Built-in single-page Web console for OAuth device login, localhost callback paste, API Key import, account aliases, batch enable/disable/delete, quota tracking, check-in, model toggling, and settings (the task center and log page were removed; logs live in the host UI)
 - Console account view is paged by provider (All / each vendor, with counts); rows are compact (~34px) so 11 accounts fit on one screen without scrolling. Actions are grouped by purpose, and buttons never shrink below their label on narrow screens
 - Request bodies pass through untouched: no prompt injection, replacement, or appending, and no rewriting of `system` / `tools` / sampling parameters
@@ -88,7 +90,7 @@ plugins:
 
 ### Option 3: Build from Source
 
-Requires Go 1.22+ and a C compiler (`CGO_ENABLED=1`), or use the bundled Docker build script (`golang:1.24` Debian glibc image):
+CPA v8.1.27's plugin host uses Go 1.26.10; Go dynamic plugins must be built with a matching toolchain. Use Go 1.26.10 and a C compiler (`CGO_ENABLED=1`), or the bundled Docker build script (`golang:1.26.10` Debian glibc image):
 
 ```bash
 git clone https://github.com/970196899/CLIProxyAPI-zhenghefreellm2api-plugin.git
@@ -170,19 +172,22 @@ Configure under `plugins.configs.zhenghefreellm` in `config.yaml` (runtime setti
 | `host_log_file` | string | auto-detect | Host log path. Empty means derive `<base>/auths/logs/main.log` or `<base>/logs/main.log` from `state_dir`; disabled when neither exists |
 | `host_log_level` | string | `info` | Minimum level mirrored to the host log: `debug` / `info` / `error` |
 
+Supported providers save successful catalog snapshots in `<state_dir>/models/<vendor>.json`. The resolved directory respects `FREETIER2API_PLUGIN_HOME` and the explicit `state_dir` setting. Missing or corrupt snapshots do not restore a hard-coded catalog.
+
 ## Project Architecture
 
 ```text
 package main / cgo        C ABI entry (main.go / cgo.go)
   └─ internal/app         composition root and ABI adapter
        ├─ internal/admin    management HTTP API + config + model catalog + console
+       ├─ internal/catalog  per-instance model catalog snapshots and offline recovery
        ├─ internal/tasks    vendor-neutral task catalog/scheduler/queue/engine
        ├─ internal/auth     account enumeration/batch/quota formatting + login sessions
        ├─ internal/vendors/<name>   provider protocol and adapter layer (single package, closed filename whitelist)
        │    ├─ adapter.go           [required] core.Vendor implementation + Instances/Configure/Match + ConfigFields
        │    ├─ chat.go              [required] protocol endpoints, signing/headers, payload transforms, Chat/ChatStream, SSE
        │    ├─ credential.go        [required] credential parsing/ownership/storage, device identity, helpers
-       │    ├─ models.go            [required] model catalog/probing + bundledModels() fallback
+       │    ├─ models.go            [required] model discovery and snapshot fallback where supported
        │    ├─ errors.go            [required] upstream error classification and retryability
        │    ├─ login.go             [required] AuthMode + login flows + refresh (exactly one)
        │    ├─ tasks.go             [optional] quota/check-in/plans/tasks/daily rewards/account profile
@@ -192,7 +197,7 @@ package main / cgo        C ABI entry (main.go / cgo.go)
        └─ internal/core            vendor-neutral contracts
 ```
 
-- Vendor packages may depend only on `core` + `hostbridge` + `logger`.
+- Vendor packages may depend only on `catalog` + `core` + `hostbridge` + `logger`.
 - `internal/core` depends only on the standard library; only `internal/app/vendors.go` may import concrete vendors.
 - Every new internal package must declare its layer boundary (`layerRules` / `internalPackages`).
 - Root-package (C ABI) tests live beside the source (`cgo_test.go`; host-buffer and read-only-page cases in `cgo_hostbuffer_test.go` on POSIX), not under `tests/`.

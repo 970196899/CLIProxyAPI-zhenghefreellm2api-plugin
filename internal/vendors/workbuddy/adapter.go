@@ -605,15 +605,16 @@ func (v *adapter) RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, err
 // ProbeModelsWithExpired 实现 core.ModelProberWithExpired：把当次探测得到的有效清单、
 // 已确认过期试用模型 ID 与可能的部分失败错误原子绑定返回，不在 runtime 维护共享可变过期表。
 func (v *adapter) ProbeModelsWithExpired(ctx context.Context, force bool) (core.ModelProbeOutcome, error) {
-	models, expired, errModels := v.client(ctx).fetchModelsWithExpired(v.region, force)
+	models, expired, errModels, complete := v.client(ctx).fetchModelsWithExpired(v.region, force)
 	var apiModels []pluginapi.ModelInfo
 	if len(models) > 0 {
 		v.rt.publishEffortTables(models)
 		apiModels = modelsToPluginAPI(models)
 	}
 	return core.ModelProbeOutcome{
-		Models:  apiModels,
-		Expired: expired,
+		Models:   apiModels,
+		Expired:  expired,
+		Complete: complete,
 	}, errModels
 }
 

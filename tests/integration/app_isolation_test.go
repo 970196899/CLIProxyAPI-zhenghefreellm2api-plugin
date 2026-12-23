@@ -213,6 +213,56 @@ func TestAppsKeepVendorSnapshotsInResolvedStateDir(t *testing.T) {
 	}
 }
 
+// 强刷必须尝试上游，失败时报告错误，但不抹掉供普通读取使用的快照。
+func TestRefreshModelsNeverReportsSnapshotAsLive(t *testing.T) {
+	for _, tc := range []struct{ vendor, file, credential, body string }{
+		{"cline", "", "", `{"free":[{"id":"fixture","displayName":"Fresh"}]}`},
+		{"zcodecn", "", "", `{"data":{"builtinModels":[{"modelId":"fixture","name":"Fresh"}]}}`},
+		{"autoclawglobal", "autoclawglobal-oc_test.json", `{"vendor":"autoclawglobal","access_token":"sk-test-autoclaw"}`, `{"models":[{"id":"fixture","name":"Fresh"}]}`},
+		{"codearts", "codearts-user-1.json", codeartsCredentialJSON, `{"builtinModels":[{"model_id":"fixture","model_name":"Fresh"}]}`},
+	} {
+		t.Run(tc.vendor, func(t *testing.T) {
+			host := installFakeHost(t)
+			setupTestPlugin(t)
+			if tc.file != "" {
+				host.addAccount("1", tc.file, tc.credential)
+			}
+			vendor, ok := testApp.Registry().ByID(tc.vendor)
+			if !ok {
+				t.Fatal("vendor missing")
+			}
+			refresher, ok := core.As[core.ModelRefresher](vendor)
+			if !ok {
+				t.Fatal("refresh capability missing")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			host.setUpstream(func(_, _, _ string) fakeUpstreamResponse {
+				return fakeUpstreamResponse{Status: http.StatusOK, Body: tc.body}
+			})
+			if got, err := refresher.RefreshModels(ctx); err != nil || len(got) != 1 || got[0].ID != "fixture" {
+				t.Fatalf("live refresh = %+v / %v", got, err)
+			}
+			host.setUpstream(func(_, _, _ string) fakeUpstreamResponse {
+				return fakeUpstreamResponse{Status: http.StatusServiceUnavailable, Body: `{}`}
+			})
+			before := host.UpstreamCalls()
+			if got, err := refresher.RefreshModels(ctx); err == nil || len(got) != 0 || host.UpstreamCalls() == before {
+				t.Errorf("503 时强刷必须报错且不返回旧目录：%+v / %v", got, err)
+			}
+			if got, err := vendor.StaticModels(ctx); err != nil || len(got) != 1 || got[0].ID != "fixture" {
+				t.Fatalf("503 后普通查询未恢复快照：%+v / %v", got, err)
+			}
+			host.setUpstream(func(_, _, _ string) fakeUpstreamResponse {
+				return fakeUpstreamResponse{Status: http.StatusUnauthorized, Body: `{}`}
+			})
+			if got, _ := vendor.StaticModels(ctx); len(got) != 0 {
+				t.Fatalf("401 不得回退快照：%+v", got)
+			}
+		})
+	}
+}
+
 func TestSnapshotWriteFailureKeepsLiveResult(t *testing.T) {
 	host := installFakeHost(t)
 	dir := t.TempDir()

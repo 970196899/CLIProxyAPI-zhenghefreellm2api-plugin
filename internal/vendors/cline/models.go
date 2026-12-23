@@ -7,8 +7,7 @@ package cline
 // 实测免费模型的 tags 可能为空，因此「是否免费」必须按**在哪个数组里**判定，
 // 只看 tags 会把免费模型误判成付费。
 //
-// 探测失败时退回上一次成功落盘的快照（internal/catalog）。不内置清单：
-// 写死的 ID 会随上游改名过期，过期清单比空清单更容易误导客户端。
+// 探测失败直接报错，不用旧快照冒充实时模型目录。
 
 import (
 	"context"
@@ -26,8 +25,6 @@ import (
 
 // modelsHTTPTimeout 是模型清单请求的上限。
 const modelsHTTPTimeout = 15 * time.Second
-
-// catalogVendor 是落盘快照的键。
 const catalogVendor = "cline"
 
 // Model 是一个 Cline 上游模型。
