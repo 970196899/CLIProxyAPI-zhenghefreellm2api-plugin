@@ -18,7 +18,6 @@ import (
 	"strings"
 	"time"
 
-	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 	"freetier2api-plugin/internal/logger"
@@ -523,12 +522,13 @@ func doMessageRequest(ctx context.Context, cred *Credential, req *core.ExecuteRe
 	if modelID == "" {
 		modelID = cp.Model
 	}
-	modelCfg, _ := findModel(catalog.FromContext(ctx), modelID)
-	// 工作区解析：上游会改名/下线模型（内置目录是编译期固化的），
-	// 以账号工作区 /config 列出的 model_id 为准，未命中回落内置值。
-	if upstreamID, wsVariant, ok := resolveWorkspaceModel(ctx, workspace, cred, baseURLOverride, modelID, modelCfg); ok {
-		modelCfg.UpstreamModel = upstreamID
-		modelCfg.Variant = wsVariant
+	var upstreamModel, variant string
+	if id := normalizeModelProbe(modelID); id != "" && id != defaultAgentModelID {
+		var ok bool
+		upstreamModel, variant, ok = resolveWorkspaceModel(ctx, workspace, cred, baseURLOverride, modelID)
+		if !ok {
+			return nil, "", 0, fmt.Errorf("model %q is not available in the current MiniMax Code workspace", modelID)
+		}
 	}
 
 	var turns []*Turn
@@ -554,13 +554,13 @@ func doMessageRequest(ctx context.Context, cred *Credential, req *core.ExecuteRe
 		"turn_id":      RandomUUID(),
 		"worktreeMode": false,
 	}
-	if modelCfg.UpstreamModel != "" {
+	if upstreamModel != "" {
 		sel := map[string]any{
-			"model_id":    modelCfg.UpstreamModel,
+			"model_id":    upstreamModel,
 			"provider_id": "minimax",
 		}
-		if modelCfg.Variant != "" {
-			sel["variant"] = modelCfg.Variant
+		if variant != "" {
+			sel["variant"] = variant
 		}
 		bodyMap["model"] = sel
 	}
@@ -587,7 +587,7 @@ func doMessageRequest(ctx context.Context, cred *Credential, req *core.ExecuteRe
 		return nil, "", 0, Classify(resp.StatusCode, string(raw))
 	}
 
-	return resp.Body, modelCfg.ID, promptTokens, nil
+	return resp.Body, normalizeModelProbe(modelID), promptTokens, nil
 }
 
 func extractUpstreamError(payload map[string]any) string {

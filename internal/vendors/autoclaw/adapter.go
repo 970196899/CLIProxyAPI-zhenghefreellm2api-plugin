@@ -8,7 +8,7 @@ package autoclaw
 // 能力面（对齐 Agent2API 实测协议）：
 //   - 凭证解析与偏严归属（accessToken/refreshToken 结构）；
 //   - chat 走 region proxy 通道（X-Request-Model 声明模型）；
-//   - 模型清单：global 实时拉 autoclaw-model-config，cn 用静态表；
+//   - 模型清单：国内版与国际版均实时拉 autoclaw-model-config；
 //   - token 自动续期（POST /userapi/v1/refresh）；
 //   - 积分额度查询（GET /agent-assetmgr/api/v2/wallets）；
 //   - 每日签到（POST .../autoclaw-task-complete，幂等）。
@@ -144,16 +144,26 @@ func (v *adapter) Match(fileName, provider string, raw map[string]any) bool {
 //
 // 探测需要一把有效凭证；借不到就返回错误（不编清单）。
 func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	return v.probeModels(ctx, false)
+}
+
+func (v *adapter) probeModels(ctx context.Context, force bool) ([]pluginapi.ModelInfo, error) {
 	ctx = catalog.WithStore(ctx, catalog.ForStateDir(v.Env.ResolvedStateDir()))
 	token := v.probeToken()
 	if token == "" {
 		return nil, fmt.Errorf("no autoclaw credential available for model probe")
 	}
-	models, errModels := FetchModels(ctx, v.resolveBaseURL(), token, v.region)
+	models, errModels := fetchModels(ctx, v.resolveBaseURL(), token, force)
 	if errModels != nil {
 		return nil, errModels
 	}
 	return v.modelsToPluginAPI(models), nil
+}
+
+// RefreshModels implements core.ModelRefresher; AutoClaw catalogs are fetched
+// directly from the selected region's upstream endpoint.
+func (v *adapter) RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	return v.probeModels(ctx, true)
 }
 
 // ModelsForAuth 返回该凭证可用的模型。
@@ -168,8 +178,6 @@ func (v *adapter) ModelsForAuth(ctx context.Context, cred *core.Credential) ([]p
 	}
 	models, errModels := FetchModels(ctx, v.resolveBaseURL(), native.AccessTokenValue(), v.region)
 	if errModels != nil {
-		// 探测失败返回空清单而不是报错：宿主会因为空清单跳过该凭证。
-		// 必须用 Info：宿主日志默认 info 级别，Debug 会被完全吞掉。
 		logger.Info("autoclaw：模型探测失败：%v", errModels)
 		return nil, nil
 	}

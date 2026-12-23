@@ -66,10 +66,13 @@ type ModelRefresher interface {
 // ModelProbeOutcome 是一次模型探测的原子结果。
 //
 // Models 为当前可用清单，Expired 为本次上游明确确认已到期/下线的模型 ID；
-// 两者绑定在同一次返回值里，并发探测时绝不会互相覆盖或错配。
+// Complete 表示本次探测完整成功，只有 Complete 且结果为空才允许清除全部旧条目。
+// 三者绑定在同一次返回值里，并发探测时绝不会互相覆盖或错配。
 type ModelProbeOutcome struct {
 	Models  []pluginapi.ModelInfo
 	Expired []string
+	// Complete 表示本次成功取得完整目录；空 Models 仅在此为 true 时能清空旧缓存。
+	Complete bool
 }
 
 // ModelProberWithExpired 由能在单次探测中同时上报已确认过期模型 ID 的供应商实现。

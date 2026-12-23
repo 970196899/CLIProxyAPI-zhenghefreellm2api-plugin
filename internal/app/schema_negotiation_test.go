@@ -32,8 +32,11 @@ func TestNegotiatedSchemaVersion(t *testing.T) {
 		{"老宿主 6", 6, 6},
 		{"中间版本 8", 8, 8},
 		{"宿主 10", 10, 10},
-		{"当前上限 11", 11, 11},
-		{"比插件新也不超过插件支持的上限 11", 99, 11},
+		{"CPA v8.1.8 契约 11", 11, 11},
+		{"CPA v8.1.27 契约 13", 13, 13},
+		{"宿主 99 封顶到 13", 99, 13},
+		{"与当前契约相同", pluginabi.SchemaVersion, pluginabi.SchemaVersion},
+		{"比插件新也不超过插件支持的上限", pluginabi.SchemaVersion + 5, pluginabi.SchemaVersion},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -84,7 +87,8 @@ func TestRegistrationNegotiatesDown(t *testing.T) {
 		{8, 8},
 		{10, 10},
 		{11, 11},
-		{99, 11},
+		{13, 13},
+		{99, 13},
 	}
 	for _, tc := range cases {
 		a.hostSchema.Store(tc.host)
@@ -96,8 +100,8 @@ func TestRegistrationNegotiatesDown(t *testing.T) {
 
 // TestSDKSchema11Contract 守卫上游 v0.1.76~v0.1.77 同步的 SDK 常量与能力字段。
 func TestSDKSchema11Contract(t *testing.T) {
-	if pluginabi.SchemaVersion != 11 {
-		t.Fatalf("pluginabi.SchemaVersion = %d, want 11", pluginabi.SchemaVersion)
+	if pluginabi.SchemaVersion != 13 {
+		t.Fatalf("pluginabi.SchemaVersion = %d, want 13", pluginabi.SchemaVersion)
 	}
 	if pluginabi.ABIVersion != 1 {
 		t.Fatalf("pluginabi.ABIVersion = %d, want 1", pluginabi.ABIVersion)

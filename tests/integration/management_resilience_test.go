@@ -11,7 +11,7 @@ package tests
 //     控制台就整家供应商缺模型；而前端只在「合计为 0」时才自动刷新。
 //
 // 对应修复：额度查询改到后台作用域（单轮 singleflight），模型列表在缓存为
-// 空时按供应商补探测（singleflight + 冷却）。
+// 空时按供应商后台补探测（singleflight + 冷却），页面轮询更新结果。
 
 import (
 	"context"
@@ -135,10 +135,6 @@ func TestConsoleModelsProbeWhenCacheEmpty(t *testing.T) {
 		return fakeUpstreamResponse{Status: http.StatusNotFound, Body: `{"code":404}`}
 	})
 
-	resp := managementCall(t, "GET", "/models")
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("/models = %d: %s", resp.StatusCode, resp.Body)
-	}
 	var payload struct {
 		Models []struct {
 			ID       string `json:"id"`
@@ -146,16 +142,18 @@ func TestConsoleModelsProbeWhenCacheEmpty(t *testing.T) {
 		} `json:"models"`
 		PendingProbes int `json:"pending_probes"`
 	}
-	if errUnmarshal := json.Unmarshal(resp.Body, &payload); errUnmarshal != nil {
-		t.Fatalf("decode models: %v (%s)", errUnmarshal, resp.Body)
-	}
-	var found bool
-	for _, model := range payload.Models {
-		if model.ID == "glm-5.2" {
-			found = true
+	if !waitFor(t, 5*time.Second, func() bool {
+		resp := managementCall(t, "GET", "/models")
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(resp.Body, &payload) != nil {
+			return false
 		}
-	}
-	if !found {
+		for _, model := range payload.Models {
+			if model.ID == "glm-5.2" {
+				return true
+			}
+		}
+		return false
+	}) {
 		t.Fatalf("console models must include the probed vendor models, got %+v (pending=%d)",
 			payload.Models, payload.PendingProbes)
 	}
@@ -349,23 +347,25 @@ func TestUnavailableCredentialStillServesConsole(t *testing.T) {
 	// 宿主因上游限流给它打上临时冷却。
 	host.MarkUnavailable("autoclawglobal-oc_test.json", true)
 
-	models := managementCall(t, "GET", "/models")
 	var payload struct {
 		Models []struct {
 			VendorID string `json:"vendor_id"`
 		} `json:"models"`
 	}
-	if errUnmarshal := json.Unmarshal(models.Body, &payload); errUnmarshal != nil {
-		t.Fatalf("decode models: %v (%s)", errUnmarshal, models.Body)
-	}
-	var listed bool
-	for _, model := range payload.Models {
-		if model.VendorID == "autoclawglobal" {
-			listed = true
+	if !waitFor(t, 5*time.Second, func() bool {
+		models := managementCall(t, "GET", "/models")
+		if json.Unmarshal(models.Body, &payload) != nil {
+			return false
 		}
-	}
-	if !listed {
-		t.Fatalf("a temporarily unavailable credential must not drop its vendor from the model list: %s", models.Body)
+		for _, model := range payload.Models {
+			if model.VendorID == "autoclawglobal" {
+				return true
+			}
+		}
+		return false
+	}) {
+		t.Fatalf("a temporarily unavailable credential must not drop its vendor from the model list: %s",
+			mustMarshal(payload.Models))
 	}
 }
 
@@ -431,7 +431,12 @@ func TestCooldownWithFailingUpstreamKeepsConsole(t *testing.T) {
 	})
 
 	// 先成功一次，把模型清单写进缓存。
-	managementCall(t, "GET", "/models")
+	if !waitFor(t, 5*time.Second, func() bool {
+		models := managementCall(t, "GET", "/models")
+		return strings.Contains(string(models.Body), "kept-model-free")
+	}) {
+		t.Fatal("initial model probe did not populate the catalog")
+	}
 
 	// 上游开始失败，宿主同时打上临时冷却。
 	healthy = false
@@ -488,13 +493,24 @@ func TestDisabledCredentialSkipsQuota(t *testing.T) {
 	}
 }
 
+// restartWithModelCache 先刷盘再重建实例。回灌的目录没有探测时间，首次 GET 应补探测。
+func restartWithModelCache(t *testing.T, stateDir string) {
+	t.Helper()
+	testApp.StopBackgroundWork()
+	cfg := setupTestPlugin(t, func(cfg *app.Config) { cfg.StateDir = stateDir })
+	testApp.ApplyModelCatalog(cfg)
+	if len(testApp.RegisteredModels("workbuddycn")) == 0 {
+		t.Fatal("重启后未恢复已落盘的 WorkBuddy 目录")
+	}
+}
+
 // TestModelsRefreshDropsRemovedModelsAndGetModelsReprobes 验证：
 //   - POST /models/refresh 直连上游拿到最新模型；
-//   - GET /models 因保鲜期为 0 秒自动触发后台 RefreshModels，下线模型随即消失；
+//   - GET /models 复用新鲜目录，重启后自动补探测并移除下线模型；
 //   - 上游 500 故障时旧缓存得以保留，且 30 秒冷却内不再重复请求上游。
 func TestModelsRefreshDropsRemovedModelsAndGetModelsReprobes(t *testing.T) {
 	host := installFakeHost(t)
-	setupTestPlugin(t)
+	cfg := setupTestPlugin(t)
 	host.addAccount("1", "cn-account", sampleCredentialJSON("cn", "cn1"))
 
 	var (
@@ -539,8 +555,14 @@ func TestModelsRefreshDropsRemovedModelsAndGetModelsReprobes(t *testing.T) {
 		t.Fatalf("initial refresh missing expected models: %+v", testApp.RegisteredModels("workbuddycn"))
 	}
 
-	// 第 2 轮：上游移除 trial-a；打开控制台（GET /models）必须自动触发补探测清出 trial-a。
+	// 新鲜缓存不重探；重启回灌的缓存没有时间戳，首次 GET 自动清出已下线的 trial-a。
 	phase.Store(2)
+	before := hits.Load()
+	fresh := managementCall(t, "GET", "/models")
+	if fresh.StatusCode != http.StatusOK || !strings.Contains(string(fresh.Body), "trial-a") || strings.Contains(string(fresh.Body), "pending_probes") || hits.Load() != before {
+		t.Fatalf("新鲜缓存不应启动探测：%s, hits=%d -> %d", fresh.Body, before, hits.Load())
+	}
+	restartWithModelCache(t, cfg.StateDir)
 	if resp := managementCall(t, "GET", "/models"); resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /models phase 2 = %d: %s", resp.StatusCode, resp.Body)
 	}
@@ -552,6 +574,7 @@ func TestModelsRefreshDropsRemovedModelsAndGetModelsReprobes(t *testing.T) {
 
 	// 第 3 轮：上游 500 故障，GET /models 保留 keep-b，且 30s 冷却内二次 GET 不再打上游。
 	phase.Store(3)
+	restartWithModelCache(t, cfg.StateDir)
 	hits.Store(0)
 	resp1 := managementCall(t, "GET", "/models")
 	if resp1.StatusCode != http.StatusOK || !strings.Contains(string(resp1.Body), "keep-b") {
@@ -599,7 +622,7 @@ func TestExpiredAllTrialModelsPurgedWithoutFallbackWhileNetworkErrorKeepsCache(t
 				if phase.Load() == 1 {
 					return fakeUpstreamResponse{
 						Status: http.StatusOK,
-						Body:   `{"code":0,"data":{"models":[{"id":"hy4-preview-f","name":"HY4 Preview"}]}}`,
+						Body:   `{"code":0,"data":{"models":[{"id":"hy4-preview-f","name":"HY4 Preview"},{"id":"expired-ordinary","name":"Expired ordinary"}]}}`,
 					}
 				}
 				return fakeUpstreamResponse{
@@ -616,13 +639,13 @@ func TestExpiredAllTrialModelsPurgedWithoutFallbackWhileNetworkErrorKeepsCache(t
 		if resp := managementCall(t, "POST", "/models/refresh"); resp.StatusCode != http.StatusOK {
 			t.Fatalf("phase 1 refresh = %d: %s", resp.StatusCode, resp.Body)
 		}
-		if got := managementCall(t, "GET", "/models"); !strings.Contains(string(got.Body), "hy4-preview-f") {
+		if got := managementCall(t, "GET", "/models"); !strings.Contains(string(got.Body), "hy4-preview-f") || !strings.Contains(string(got.Body), "expired-ordinary") {
 			t.Fatalf("phase 1 GET /models missing hy4-preview-f: %s", got.Body)
 		}
 		statePath := filepath.Join(stateDir, "state.json")
 		if !waitFor(t, 5*time.Second, func() bool {
 			raw, errRead := os.ReadFile(statePath)
-			return errRead == nil && strings.Contains(string(raw), "hy4-preview-f")
+			return errRead == nil && strings.Contains(string(raw), "hy4-preview-f") && strings.Contains(string(raw), "expired-ordinary")
 		}) {
 			t.Fatalf("phase 1 state.json did not persist hy4-preview-f: %s", statePath)
 		}
@@ -639,12 +662,12 @@ func TestExpiredAllTrialModelsPurgedWithoutFallbackWhileNetworkErrorKeepsCache(t
 		if got2.StatusCode != http.StatusOK {
 			t.Fatalf("phase 2 GET /models = %d: %s", got2.StatusCode, got2.Body)
 		}
-		if strings.Contains(string(got2.Body), "hy4-preview-f") {
+		if strings.Contains(string(got2.Body), "hy4-preview-f") || strings.Contains(string(got2.Body), "expired-ordinary") {
 			t.Fatalf("phase 2 GET /models must not resurrect expired hy4-preview-f: %s", got2.Body)
 		}
 		if !waitFor(t, 5*time.Second, func() bool {
 			raw, errRead := os.ReadFile(statePath)
-			return errRead == nil && !strings.Contains(string(raw), "hy4-preview-f")
+			return errRead == nil && !strings.Contains(string(raw), "hy4-preview-f") && !strings.Contains(string(raw), "expired-ordinary")
 		}) {
 			raw, _ := os.ReadFile(statePath)
 			t.Fatalf("state.json must purge expired hy4-preview-f within 5s, got: %s", string(raw))
@@ -728,6 +751,7 @@ func TestExpiredAllTrialModelsPurgedWithoutFallbackWhileNetworkErrorKeepsCache(t
 		}
 
 		// 连续两次 GET /models：第 1 次触发部分失败后进入 30s 冷却，第 2 次不得重复请求上游。
+		restartWithModelCache(t, stateDir)
 		hits.Store(0)
 		g1 := managementCall(t, "GET", "/models")
 		if g1.StatusCode != http.StatusOK || !strings.Contains(string(g1.Body), "ent-keep") || strings.Contains(string(g1.Body), "hy4-preview-f") {
@@ -780,6 +804,7 @@ func TestExpiredAllTrialModelsPurgedWithoutFallbackWhileNetworkErrorKeepsCache(t
 		}
 
 		failing.Store(true)
+		restartWithModelCache(t, stateDir)
 		hits.Store(0)
 		g1 := managementCall(t, "GET", "/models")
 		if g1.StatusCode != http.StatusOK || !strings.Contains(string(g1.Body), "keep-glm") {
@@ -836,6 +861,7 @@ func TestWorkBuddyConcurrentRefreshPreservesNewerCatalogConsoleAndState(t *testi
 			select {
 			case <-releaseFirst:
 			case <-time.After(2 * time.Second):
+				return fakeUpstreamResponse{Status: http.StatusGatewayTimeout, Body: `{"error":"first refresh not released"}`}
 			}
 			return fakeUpstreamResponse{
 				Status: http.StatusOK,
@@ -860,8 +886,18 @@ func TestWorkBuddyConcurrentRefreshPreservesNewerCatalogConsoleAndState(t *testi
 		t.Fatal("refresh #1 did not reach upstream /v3/config")
 	}
 
-	if resp2 := managementCall(t, "POST", "/models/refresh"); resp2.StatusCode != http.StatusOK {
-		t.Fatalf("refresh #2 status = %d: %s", resp2.StatusCode, resp2.Body)
+	// 同一回调的请求合并为一轮。这里要交错两轮独立探测，使用不同的宿主回调 ID。
+	raw := callMethod(t, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
+		Method: "POST", Path: "/v0/management/plugins/zhenghefreellm/models/refresh",
+		Headers: http.Header{"X-Host-Callback-Id": []string{testCallbackID + "-second"}},
+	})
+	var resp2 pluginapi.ManagementResponse
+	if err := json.Unmarshal(raw, &resp2); err != nil || resp2.StatusCode != http.StatusOK {
+		t.Fatalf("refresh #2 = %s, err=%v", raw, err)
+	}
+	calls := v3Calls.Load()
+	if regs := testApp.RegisteredModels("workbuddycn"); calls != 2 || len(regs) != 1 || regs[0].ID != "fresh-model" {
+		t.Fatalf("旧刷新释放前，新刷新必须已提交：calls=%d, models=%+v", calls, testApp.RegisteredModels("workbuddycn"))
 	}
 
 	release()

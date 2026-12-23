@@ -67,6 +67,9 @@ func TestRegistryManifestIsValid(t *testing.T) {
 		if entry.ID != app.PluginID {
 			t.Fatalf("registry id = %q, must match the plugin id %q (the library file name)", entry.ID, app.PluginID)
 		}
+		if entry.ID != "zhenghefreellm" || entry.Name != "Zhenghe FreeLLM 2API" || entry.Author != "970196899" || entry.Repository != "https://github.com/970196899/CLIProxyAPI-zhenghefreellm2api-plugin" {
+			t.Fatalf("registry entry does not preserve the published plugin identity: id=%q name=%q author=%q repository=%q", entry.ID, entry.Name, entry.Author, entry.Repository)
+		}
 		if !pluginIDPattern.MatchString(entry.ID) {
 			t.Fatalf("id %q does not match the host pattern", entry.ID)
 		}

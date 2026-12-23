@@ -100,7 +100,8 @@ func TestRegisterAndReconfigureNegotiatesSchema(t *testing.T) {
 		{"reconfigure 10", pluginabi.MethodPluginReconfigure, app.LifecycleRequest{ConfigYAML: cfgYAML, SchemaVersion: 10}, 10},
 		{"reconfigure 6", pluginabi.MethodPluginReconfigure, app.LifecycleRequest{ConfigYAML: cfgYAML, SchemaVersion: 6}, 6},
 		{"reconfigure missing schema_version", pluginabi.MethodPluginReconfigure, map[string]any{"config_yaml": cfgYAML}, 1},
-		{"reconfigure 99 capped at 11", pluginabi.MethodPluginReconfigure, app.LifecycleRequest{ConfigYAML: cfgYAML, SchemaVersion: 99}, 11},
+		{"reconfigure 13", pluginabi.MethodPluginReconfigure, app.LifecycleRequest{ConfigYAML: cfgYAML, SchemaVersion: 13}, 13},
+		{"reconfigure 99 capped at 13", pluginabi.MethodPluginReconfigure, app.LifecycleRequest{ConfigYAML: cfgYAML, SchemaVersion: 99}, 13},
 	}
 
 	for _, step := range steps {

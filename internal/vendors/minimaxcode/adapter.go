@@ -94,57 +94,67 @@ func (v *adapter) Match(fileName, provider string, raw map[string]any) bool {
 
 // ---- 模型 ----
 
-// ModelsForAuth 返回本区域「内置目录 ∪ 账号工作区」的模型清单。
-//
-// 内置目录是注册表骨架：它带完整的上下文/输出/工具元数据，以及插件侧
-// 构造的 -thinking 变体 ID。工作区 /config 是上游当前可用模型的权威来源，
-// 但只用来补充内置目录里没有的新模型——整体替换会让既有 ID（尤其
-// -thinking）与元数据消失，造成兼容性回归。
-//
-// 拉取失败时只用内置目录：宁可给旧 ID 也不给空清单（空清单会让宿主
-// 淘汰凭证，而旧 ID 至多在对话时报错）。
+// ModelsForAuth 返回当前账号上游工作区实时提供的模型清单。
 func (v *adapter) ModelsForAuth(ctx context.Context, cred *core.Credential) ([]pluginapi.ModelInfo, error) {
-	ctx = catalog.WithStore(ctx, catalog.ForStateDir(v.Env.ResolvedStateDir()))
-	previous := staticModels(catalog.FromContext(ctx))
-	static := modelsToPluginAPI(previous)
-	native, errNative := v.Native(cred)
-	if errNative != nil {
-		return static, nil
+	native, err := v.Native(cred)
+	if err != nil || native == nil {
+		return v.snapshotModels(), nil
 	}
-	workspace := v.workspace.models(ctx, native, v.baseURL)
-	merged := mergeWorkspaceModels(static, workspace)
-	if len(workspace) > 0 {
-		// 成功合并的一轮落盘：下一轮上游抖动时用它代替内置清单兜底。
-		catalog.FromContext(ctx).Save(catalogVendor, modelsFromInfo(merged, previous, workspace))
+	models, err := v.refreshWorkspace(ctx, native)
+	if err != nil && !core.IsDefinitiveFailure(err) {
+		return v.snapshotModels(), nil
 	}
-	return merged, nil
+	return models, err
 }
 
-// StaticModels 返回本区域的模型清单。
+func (v *adapter) snapshotModels() []pluginapi.ModelInfo {
+	return modelsToPluginAPI(staticModels(catalog.ForStateDir(v.Env.ResolvedStateDir())))
+}
+
+// 成功时以本次工作区为准，同时更新账号内存缓存和冷启动快照。
+func (v *adapter) refreshWorkspace(ctx context.Context, native *Credential) ([]pluginapi.ModelInfo, error) {
+	workspace, err := fetchWorkspaceModels(ctx, native, v.baseURL)
+	if err != nil {
+		return nil, err
+	}
+	if len(workspace) == 0 {
+		return nil, core.NewPluginError("minimax_config_empty", "upstream returned no MiniMax Code models", 502)
+	}
+	v.workspace.replace(native, v.baseURL, workspace)
+	models := mergeWorkspaceModels(nil, workspace)
+	store := catalog.ForStateDir(v.Env.ResolvedStateDir())
+	store.Save(catalogVendor, modelsFromInfo(models, workspace))
+	return models, nil
+}
+
+// RefreshModels fetches the current account workspace directly from upstream.
+func (v *adapter) RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	native, okNative := core.ProbeNativeCredential(v.Env, v.ID(), func(credential *core.Credential) (*Credential, bool) {
+		native, errNative := v.Native(credential)
+		return native, errNative == nil
+	})
+	if !okNative || native == nil {
+		return nil, core.NewPluginError("minimax_credential_missing", "no usable MiniMax Code credential is available for model refresh", 404)
+	}
+	return v.refreshWorkspace(ctx, native)
+}
+
+// StaticModels 优先读取工作区；缺少可用账号或临时不可达时保留冷启动能力。
 func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
-	ctx = catalog.WithStore(ctx, catalog.ForStateDir(v.Env.ResolvedStateDir()))
-	models, errModels := FetchModels(ctx, v.region)
-	if errModels != nil {
-		return nil, errModels
+	models, err := v.RefreshModels(ctx)
+	if err != nil && !core.IsDefinitiveFailure(err) {
+		return v.snapshotModels(), nil
 	}
-	return modelsToPluginAPI(models), nil
+	return models, err
 }
 
-// modelsToPluginAPI 把上游模型条目转成宿主契约类型。
+// modelsToPluginAPI converts model metadata to the host contract.
 func modelsToPluginAPI(models []Model) []pluginapi.ModelInfo {
 	return core.ConvertModels(models, func(model Model) (core.ModelDescriptor, bool) {
 		if strings.TrimSpace(model.ID) == "" {
 			return core.ModelDescriptor{}, false
 		}
-		return core.ModelDescriptor{
-			ID:                 model.ID,
-			Name:               model.Name,
-			Description:        model.Description,
-			ContextLength:      model.ContextWindow,
-			MaxOutputTokens:    model.MaxOutput,
-			SupportsTools:      model.SupportsTools,
-			CanDisableThinking: !model.IsReasoning,
-		}, true
+		return core.ModelDescriptor{ID: model.ID, Name: model.Name, Description: model.Description, ContextLength: model.ContextWindow, MaxOutputTokens: model.MaxOutput, SupportsTools: model.SupportsTools, CanDisableThinking: !model.IsReasoning}, true
 	})
 }
 
@@ -247,5 +257,6 @@ var (
 	_ core.LoginProvider   = (*adapter)(nil)
 	_ core.QuotaProvider   = (*adapter)(nil)
 	_ core.ModelsProvider  = (*adapter)(nil)
+	_ core.ModelRefresher  = (*adapter)(nil)
 	_ core.TaskRunner      = (*adapter)(nil)
 )

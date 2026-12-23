@@ -151,8 +151,12 @@ func (v *adapter) LegacyIDs() []string {
 
 // StaticModels 返回模型清单。
 func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	return v.probeModels(ctx, false)
+}
+
+func (v *adapter) probeModels(ctx context.Context, force bool) ([]pluginapi.ModelInfo, error) {
 	ctx = catalog.WithStore(ctx, catalog.ForStateDir(v.Env.ResolvedStateDir()))
-	models, errModels := FetchModels(ctx)
+	models, errModels := fetchModels(ctx, force)
 	if errModels != nil {
 		return nil, errModels
 	}
@@ -160,6 +164,12 @@ func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, erro
 	// 每轮探测后整表写成「订阅」，与 cline 的 CostPass 文案保持一致。
 	v.applyModelCredits(models)
 	return modelsToPluginAPI(models), nil
+}
+
+// RefreshModels implements core.ModelRefresher. FetchModels always queries the
+// upstream configuration endpoints directly.
+func (v *adapter) RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	return v.probeModels(ctx, true)
 }
 
 // applyModelCredits 用一轮模型清单整表替换倍率表。

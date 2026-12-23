@@ -23,6 +23,7 @@ type modelCacheEntry struct {
 	fetchedAt time.Time
 	lastFail  time.Time
 	probeGen  uint64
+	lastErr   error
 }
 
 func (r *runtime) nextModelProbeGen(region Region) uint64 {
@@ -35,9 +36,10 @@ func (r *runtime) nextModelProbeGen(region Region) uint64 {
 	return r.modelProbeSeq[region]
 }
 
-// 缓存窗口。与上游的探测代价匹配：清单变化很慢，但失败后要尽快允许重试。
+// Match the console catalog freshness window so WorkBuddy does not keep a
+// locally cached model list longer than other providers.
 const (
-	modelCacheTTL        = time.Hour
+	modelCacheTTL        = 3 * time.Minute
 	modelCacheFailWindow = 5 * time.Minute
 )
 
@@ -228,10 +230,9 @@ func nonChatModel(entry dynModelEntry) bool {
 
 // FetchModels 返回某个域的模型清单。
 //
-// 失败时返回缓存（哪怕已过期）而不是错误：上游偶发抖动不该让整个模型列表消失。
-// 从未成功过则返回错误，由调用方决定是否暴露给用户。
+// 普通读取在上游失败和冷却期间沿用旧目录；显式刷新则保留错误。
 func (c *Client) FetchModels(region Region) ([]ModelInfo, error) {
-	models, _, errFetch := c.fetchModelsWithExpired(region, false)
+	models, _, errFetch, _ := c.fetchModelsWithExpired(region, false)
 	return models, errFetch
 }
 
@@ -241,20 +242,16 @@ func (c *Client) FetchModels(region Region) ([]ModelInfo, error) {
 // 旧清单——「读取模型清单」是用户的显式动作，拿旧数据冒充成功会让下架模型
 // 永远看起来还在。
 func (c *Client) FetchModelsForce(region Region) ([]ModelInfo, error) {
-	models, _, errFetch := c.fetchModelsWithExpired(region, true)
+	models, _, errFetch, _ := c.fetchModelsWithExpired(region, true)
 	return models, errFetch
 }
 
-// fetchModelsWithExpired 拉取某域模型清单，并把当次确认过期的试用模型 ID 原子返回。
+// fetchModelsWithExpired 拉取某域模型清单，并返回当次确认的过期 ID 与目录完整性。
 //
-// 严格区分四类结局：
-//   - 全成功（含全因试用期满清空）：直接用最新清单更新缓存并返回 (models, expired, nil)；
-//   - 部分上游失败（如 /v3/config 报试用过期但企业目录 500）：仅精准剔除 expired 并保留
-//     企业目录等未确认失效的旧缓存模型；force=true 时同时返回 partialErr 以便管理层触发
-//     30 秒失败冷却并报告部分失败，force=false 仍可正常回读保留清单；
-//   - 全失败或普通空回包（expired 为空）：保留旧缓存并打点 lastFail；force=true 必须返回
-//     errFetch 绝不吞错，force=false 在有旧缓存时回落旧缓存。
-func (c *Client) fetchModelsWithExpired(region Region, force bool) ([]ModelInfo, []string, error) {
+// 严格区分完整结果与部分失败。只有完整成功（包括全部试用模型到期而目录清空）
+// 才返回 complete=true；部分失败保留未确认失效的旧条目、精准剔除 expired，并将
+// complete=false 带给 Catalog，防止误删或误刷新普通旧条目。显式强刷仍返回部分错误。
+func (c *Client) fetchModelsWithExpired(region Region, force bool) ([]ModelInfo, []string, error, bool) {
 	rt := c.rt
 	rt.modelMu.Lock()
 	entry, hasCache := rt.modelCache[region]
@@ -262,11 +259,10 @@ func (c *Client) fetchModelsWithExpired(region Region, force bool) ([]ModelInfo,
 
 	if !force && hasCache && len(entry.models) > 0 {
 		if time.Since(entry.fetchedAt) < modelCacheTTL {
-			return rt.filterBlockedModels(region, entry.models), nil, nil
+			return rt.filterBlockedModels(region, entry.models), nil, nil, true
 		}
-		// 失败冷却期内不重复打上游。
 		if time.Since(entry.lastFail) < modelCacheFailWindow {
-			return rt.filterBlockedModels(region, entry.models), nil, nil
+			return rt.filterBlockedModels(region, entry.models), nil, nil, true
 		}
 	}
 
@@ -278,6 +274,7 @@ func (c *Client) fetchModelsWithExpired(region Region, force bool) ([]ModelInfo,
 		stale := gen < cached.probeGen
 		if !stale {
 			cached.lastFail = time.Now()
+			cached.lastErr = errFetch
 			if len(cached.models) == 0 {
 				cached.models = entry.models
 			}
@@ -292,12 +289,12 @@ func (c *Client) fetchModelsWithExpired(region Region, force bool) ([]ModelInfo,
 
 		if stale {
 			if force {
-				return nil, nil, errFetch
+				return nil, nil, errFetch, false
 			}
 			if len(currentModels) > 0 {
-				return rt.filterBlockedModels(region, currentModels), nil, nil
+				return rt.filterBlockedModels(region, currentModels), nil, nil, false
 			}
-			return nil, nil, errFetch
+			return nil, nil, errFetch, false
 		}
 		if len(expired) > 0 {
 			remaining := []ModelInfo{}
@@ -305,17 +302,17 @@ func (c *Client) fetchModelsWithExpired(region Region, force bool) ([]ModelInfo,
 				remaining = rt.filterBlockedModels(region, currentModels)
 			}
 			if force {
-				return remaining, expired, partialErr
+				return remaining, expired, partialErr, false
 			}
-			return remaining, expired, nil
+			return remaining, expired, nil, false
 		}
 		if force {
-			return nil, nil, errFetch
+			return nil, nil, errFetch, false
 		}
 		if len(currentModels) > 0 {
-			return rt.filterBlockedModels(region, currentModels), nil, nil
+			return rt.filterBlockedModels(region, currentModels), nil, nil, false
 		}
-		return nil, nil, errFetch
+		return nil, nil, errFetch, false
 	}
 
 	if partialErr != nil {
@@ -329,9 +326,9 @@ func (c *Client) fetchModelsWithExpired(region Region, force bool) ([]ModelInfo,
 				filtered = rt.filterBlockedModels(region, newer)
 			}
 			if force {
-				return filtered, nil, partialErr
+				return filtered, nil, partialErr, false
 			}
-			return filtered, nil, nil
+			return filtered, nil, nil, false
 		}
 		if len(cached.models) == 0 {
 			cached.models = entry.models
@@ -340,15 +337,16 @@ func (c *Client) fetchModelsWithExpired(region Region, force bool) ([]ModelInfo,
 		mergedKeep := mergePreservingCached(models, prevKept)
 		cached.models = mergedKeep
 		cached.lastFail = time.Now()
+		cached.lastErr = partialErr
 		cached.probeGen = gen
 		rt.modelCache[region] = cached
 		rt.modelMu.Unlock()
 
 		filtered := rt.filterBlockedModels(region, mergedKeep)
 		if force {
-			return filtered, expired, partialErr
+			return filtered, expired, partialErr, false
 		}
-		return filtered, expired, nil
+		return filtered, expired, nil, false
 	}
 
 	rt.modelMu.Lock()
@@ -357,16 +355,16 @@ func (c *Client) fetchModelsWithExpired(region Region, force bool) ([]ModelInfo,
 		newer := append([]ModelInfo(nil), cached.models...)
 		rt.modelMu.Unlock()
 		if len(newer) == 0 {
-			return []ModelInfo{}, nil, nil
+			return []ModelInfo{}, nil, nil, false
 		}
-		return rt.filterBlockedModels(region, newer), nil, nil
+		return rt.filterBlockedModels(region, newer), nil, nil, false
 	}
 	rt.modelCache[region] = modelCacheEntry{models: models, fetchedAt: time.Now(), probeGen: gen}
 	rt.modelMu.Unlock()
 	if len(models) == 0 {
-		return []ModelInfo{}, expired, nil
+		return []ModelInfo{}, expired, nil, true
 	}
-	return rt.filterBlockedModels(region, models), expired, nil
+	return rt.filterBlockedModels(region, models), expired, nil, true
 }
 
 // blockedModelTTL 是「上游明确说没有这个模型」的隔离时长。
