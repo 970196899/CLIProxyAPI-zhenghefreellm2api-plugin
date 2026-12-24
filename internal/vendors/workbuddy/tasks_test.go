@@ -709,16 +709,53 @@ func TestParseBalanceKeepsAccountsWithoutStatus(t *testing.T) {
 	}
 }
 
-// TestPackageRemainUsedFallsBackToCapacityForBasePack 锁定月度基础包：
-// 上游对非周转基础包下发 Capacity 500/500/0、Cycle 500/0/500，
-// 无条件采信 CycleCapacityRemain 会把未动过的 500 点判成「剩余 0、已用 500」。
-func TestPackageRemainUsedFallsBackToCapacityForBasePack(t *testing.T) {
+// TestPackageRemainUsedCycleWinsForBasePack 锁定基础包始终采信有效的 Cycle 账：
+// 上游下发 Capacity 500/500/0、Cycle 500/0/500 时，基础包已经耗尽。
+func TestPackageRemainUsedCycleWinsForBasePack(t *testing.T) {
 	remain, used, size := packageRemainUsed(billingResourceAccount{
 		CapacitySize: 500, CapacityRemain: 500, CapacityUsed: 0,
 		CycleCapacitySize: 500, CycleCapacityRemain: 0, CycleCapacityUsed: 500,
 	})
-	if remain != 500 || used != 0 || size != 500 {
-		t.Fatalf("base pack: remain=%d used=%d size=%d, want 500/0/500", remain, used, size)
+	if remain != 0 || used != 500 || size != 500 {
+		t.Fatalf("base pack: remain=%d used=%d size=%d, want 0/500/500", remain, used, size)
+	}
+}
+
+// TestPackageRemainUsedFallsBackToCapacityWhenCycleSizeZero 锁定 Cycle 字段缺失时沿用 Capacity 账。
+func TestPackageRemainUsedFallsBackToCapacityWhenCycleSizeZero(t *testing.T) {
+	tests := []struct {
+		name       string
+		account    billingResourceAccount
+		wantRemain int64
+		wantUsed   int64
+		wantSize   int64
+	}{
+		{
+			name:       "infer used from capacity",
+			account:    billingResourceAccount{CapacitySize: 500, CapacityRemain: 200},
+			wantRemain: 200,
+			wantUsed:   300,
+			wantSize:   500,
+		},
+		{
+			name:       "keep reported capacity used",
+			account:    billingResourceAccount{CapacitySize: 500, CapacityRemain: 200, CapacityUsed: 50},
+			wantRemain: 200,
+			wantUsed:   50,
+			wantSize:   500,
+		},
+		{
+			name:    "all zero",
+			account: billingResourceAccount{},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			remain, used, size := packageRemainUsed(tc.account)
+			if remain != tc.wantRemain || used != tc.wantUsed || size != tc.wantSize {
+				t.Fatalf("got %d/%d/%d, want %d/%d/%d", remain, used, size, tc.wantRemain, tc.wantUsed, tc.wantSize)
+			}
+		})
 	}
 }
 
@@ -764,6 +801,47 @@ func TestBuildQuotaResponseGroupsBySubProductCode(t *testing.T) {
 	if len(response.Groups[1].Buckets) != 2 {
 		t.Fatalf("second group buckets = %d, want 2", len(response.Groups[1].Buckets))
 	}
+
+	t.Run("exhausted_base", func(t *testing.T) {
+		exhaustedRaw := `{"Response":{"Data":{"Accounts":[
+		  {"PackageName":"每日签到","SubProductCode":"sp_tcaca_codebuddyide_bonus_pack","CapacitySize":100,"CapacityRemain":80},
+		  {"PackageName":"月度基础包","SubProductCode":"sp_tcaca_codebuddy_ide","CapacitySize":500,"CapacityRemain":500,"CapacityUsed":0,"CycleCapacitySize":500,"CycleCapacityRemain":0,"CycleCapacityUsed":500},
+		  {"PackageName":"裂变奖励","SubProductCode":"sp_tcaca_codebuddyide_bonus_pack","CapacitySize":100,"CapacityRemain":100}
+		]}}}`
+		var exhaustedPayload billingResourceResponse
+		if errUnmarshal := json.Unmarshal([]byte(exhaustedRaw), &exhaustedPayload); errUnmarshal != nil {
+			t.Fatalf("unmarshal: %v", errUnmarshal)
+		}
+		balance := parseBalance(exhaustedPayload)
+		if balance.Remain != 180 || balance.Total != 700 {
+			t.Fatalf("balance = %v/%v, want 180/700", balance.Remain, balance.Total)
+		}
+
+		exhaustedResponse := BuildQuotaResponse(testTaskCredential("uid-exhausted-base"), balance)
+		metrics := make(map[string]float64, len(exhaustedResponse.Summary))
+		for _, metric := range exhaustedResponse.Summary {
+			metrics[metric.Key] = metric.Value
+		}
+		for key, want := range map[string]float64{
+			"credit_remain": 180,
+			"credit_total":  700,
+			"credit_used":   520,
+		} {
+			got, ok := metrics[key]
+			if !ok || got != want {
+				t.Fatalf("summary %s = %v (present=%t), want %v", key, got, ok, want)
+			}
+		}
+		if len(exhaustedResponse.Groups) != 2 ||
+			len(exhaustedResponse.Groups[0].Buckets) != 1 ||
+			len(exhaustedResponse.Groups[1].Buckets) != 2 {
+			t.Fatalf("groups/buckets = %+v, want 2 groups with 1 and 2 buckets", exhaustedResponse.Groups)
+		}
+		baseBucket := exhaustedResponse.Groups[0].Buckets[0]
+		if baseBucket.RemainingFraction != 0 || baseBucket.Description != "0 / 500" {
+			t.Fatalf("base bucket = %+v, want remaining fraction 0 and description 0 / 500", baseBucket)
+		}
+	})
 }
 
 // TestBuildQuotaResponseKeepsSameNameAcrossGroups 锁定聚合键必须带产品码：
