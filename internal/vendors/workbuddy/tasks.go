@@ -2848,7 +2848,6 @@ type billingResourceResponse struct {
 //     remain 先钳到 [0, size]；used 取 CycleUsed 与 size-remain 的较大者，
 //     且当 used 更大时反推 remain = size - used；
 //   - 否则回退 Capacity 三字段，used 为 0 但 size > remain 时按差值补 used。
-//
 func packageRemainUsed(account billingResourceAccount) (remain, used, size int64) {
 	if account.CycleCapacitySize > 0 {
 		remain = account.CycleCapacityRemain
