@@ -244,6 +244,89 @@
     });
   }
 
+  // 诊断从当前账号的只读快照渲染。未知枚举不回显原文。
+  var eventLabels = {
+    unverified: "未验证", healthy: "正常", renewal_error: "续期异常", reauthorize: "需重新授权", network: "网络异常", save_error: "保存异常",
+    authorization: "授权", renewal: "续期", quota: "额度", chat: "对话", success: "成功", length: "长度截断",
+    revoked: "授权已撤销", rejected: "授权被拒绝", invalid_response: "上游响应无效", rate_limited: "上游限流", exhausted: "积分耗尽",
+    model_unavailable: "模型不可用", cooldown: "插件冷却", empty: "空响应", aborted: "上游中止", interrupted: "读流中断", business: "业务错误", unavailable: "上游不可用",
+    host: "宿主", scheduled: "定时保活", manual: "手动保活", task: "任务", saved: "已保存", handed_off: "已交宿主", skipped: "未执行", failed: "失败", not_applicable: "不适用"
+  };
+  function eventLabel(key) {
+    return Object.prototype.hasOwnProperty.call(eventLabels, key) ? t(eventLabels[key]) : "—";
+  }
+  function eventTime(value) {
+    var at = new Date(value);
+    return value && Number.isFinite(at.getTime()) ? at.toLocaleString() : "—";
+  }
+  function renewalNotes(e) {
+    var save = e.save || {}, notes = [];
+    if (e.source) notes.push(t("来源") + ": " + eventLabel(e.source));
+    if (typeof e.rotated === "boolean" && (e.reason === "success" || e.reason === "save_error")) notes.push(t(e.rotated ? "已轮换" : "未轮换"));
+    if (save.hot) notes.push(t("热更新") + ": " + eventLabel(save.hot));
+    if (save.disk) notes.push(t("磁盘写入") + ": " + eventLabel(save.disk));
+    return notes;
+  }
+  function buildAccountEvents(cell, data) {
+    var row = el("tr"), detail = el("td", null, "account-events"), toggle = el("button", t("最近事件"), "act cell-btn");
+    row.hidden = true;
+    detail.colSpan = 8;
+    row.appendChild(detail);
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.addEventListener("click", function () {
+      row.hidden = !row.hidden;
+      toggle.setAttribute("aria-expanded", String(!row.hidden));
+    });
+    cell.appendChild(toggle);
+    cell.appendChild(el("div", t("凭证健康") + ": " + eventLabel(data.health), "account-note"));
+    if (data.host_unavailable) cell.appendChild(el("div", t("宿主不可用"), "account-note"));
+    var last = data.last_renewal;
+    if (last) {
+      var reason = last.reason === "success" && last.save && last.save.hot === "handed_off" ? "handed_off" : last.reason;
+      cell.appendChild(el("div", t("最近续期") + ": " + eventTime(last.at) + " · " + eventLabel(reason), "account-note"));
+    }
+    var success = data.success || {}, events = data.events || [];
+    ["authorization", "renewal", "quota", "chat"].forEach(function (stage) {
+      if (!success[stage]) return;
+      var line = [eventLabel(stage) + " · " + t("最近成功"), eventTime(success[stage])];
+      if (stage === "chat" && data.last_chat === "length") line.push(t("长度截断"));
+      if (stage === "renewal" && last && last.reason === "success") line = line.concat(renewalNotes(last));
+      detail.appendChild(el("div", line.join(" · "), "account-note"));
+    });
+    events.forEach(function (e) {
+      var line = [eventTime(e.at), eventLabel(e.stage), eventLabel(e.reason)];
+      if (e.model) line.push(e.model);
+      if (/^(?:[1-5]\d\d|12153|11102|6004|14018|11101|11115|11128|11135|11140)$/.test(e.code)) line.push(e.code);
+      if (Number.isSafeInteger(e.count)) line.push(t("次数") + ": " + e.count);
+      if (e.stage === "renewal") line = line.concat(renewalNotes(e));
+      if (e.recover_at) line.push(t("上游恢复") + ": " + eventTime(e.recover_at));
+      if (e.plugin_until) line.push(t("插件冷却至") + ": " + eventTime(e.plugin_until));
+      if (!e.recover_at && !e.plugin_until) line.push(t("恢复时间未知"));
+      detail.appendChild(el("div", line.join(" · "), "account-note"));
+    });
+    if (!detail.children.length) detail.appendChild(el("div", t("本次运行暂无事件"), "account-note muted"));
+    return row;
+  }
+
+  // 日小计和时间由同一份 UTC+8 投影给出，不在浏览器中按本地时区重新分组。
+  function appendExpiries(cell, entries) {
+    if (!entries || !entries.length) return;
+    var previous = "";
+    cell.appendChild(el("div", t("到期积分") + " (UTC+8)", "account-note muted"));
+    entries.forEach(function (entry) {
+      if (!entry.day || !entry.at) {
+        cell.appendChild(el("div", t("到期时间未知") + ": " + entry.remain, "account-note"));
+        return;
+      }
+      if (entry.day !== previous) {
+        previous = entry.day;
+        cell.appendChild(el("div", entry.day + " · " + t("小计") + " " + entry.day_total, "expiry-day"));
+      }
+      cell.appendChild(el("div", entry.at.slice(11).split("+")[0] + " · " + entry.remain, "expiry-time"));
+    });
+  }
+
   function renderAccounts(status) {
     var host = document.getElementById("accounts");
     host.textContent = "";
@@ -309,7 +392,9 @@
       // historyRow 是该账号的展开行（无历史或未展开时为 null / hidden）。
       var historyRow = null;
       row.appendChild(accountCheckCell(account));
-      row.appendChild(cellWith(account.disabled ? pill(language === "en" ? "Disabled" : "停用", "err") : pill(language === "en" ? "Enabled" : "启用", "ok")));
+      var stateCell = cellWith(account.disabled ? pill(language === "en" ? "Disabled" : "停用", "err") : pill(language === "en" ? "Enabled" : "启用", "ok"));
+      var eventRow = account.diagnostics ? buildAccountEvents(stateCell, account.diagnostics) : null;
+      row.appendChild(stateCell);
 
       var vendor = vendorLabel(account.vendor_id, account.realm);
       var vendorCell = el("td");
@@ -394,6 +479,9 @@
           row.appendChild(el("td", "-- / --", "muted"));
           row.appendChild(el("td", "--", "muted"));
         }
+      } else if (quota.credit_available === false) {
+        row.appendChild(el("td", t("未提供模型积分"), "muted"));
+        row.appendChild(el("td", "—", "muted"));
       } else if (!quota.ok) {
         // 失败原因必须看得见：只渲染「--」时用户分不清是凭证失效、上游抖动
         // 还是本来就查不到，也就不知道该重新授权还是稍后再查。后端已经把
@@ -429,6 +517,7 @@
             (quota.fetched_at ? t("（取于 ") + quota.fetched_at.slice(0, 19).replace("T", " ") + "）" : "") +
             "：" + (quota.stale_reason || t("原因未知"));
         }
+        appendExpiries(remainCell, quota.expiries);
         row.appendChild(remainCell);
         // 待生效的活动授予跟在「剩余 / 总额」后面：它已经领到但还没进桶，
         // 既不能算进上面两个数（会让人以为现在就能用），也不能不显示。
@@ -475,6 +564,7 @@
       table.appendChild(row);
       // 展开行紧随账号行：展开/收起只影响这一个账号，不重排整张表。
       if (historyRow) table.appendChild(historyRow);
+      if (eventRow) table.appendChild(eventRow);
     });
     host.appendChild(table);
 

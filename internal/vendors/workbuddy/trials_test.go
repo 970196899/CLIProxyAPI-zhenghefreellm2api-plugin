@@ -2,6 +2,8 @@ package workbuddy
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,6 +14,53 @@ import (
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/logger"
 )
+
+func TestWBChatBlockPolicy(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+			block  bool
+		}{
+			{"badRequest", 400, `{"code":11102}`, true}, {"notFound", 404, `{"error":{"code":"11102"}}`, true},
+			{"frame", 200, `data: {"error":{"code":11102}}`, false}, {"code", 200, `data: {"code":"11102"}`, false},
+		} {
+			t.Run(fmt.Sprintf("%t/%s", stream, tc.name), func(t *testing.T) {
+				dir := t.TempDir()
+				env := core.Env{Host: staticStateDirHost{stateDir: dir}}
+				v := newInstance(env, RegionCN).(*adapter)
+				v.rt.markModelBlocked(RegionCN, "other")
+				path := filepath.Join(dir, trialStateFile)
+				disk := func() map[string]time.Time { var store trialStore; return store.snapshotBlocked(path) }
+				other, key := blockedKey(RegionCN, "other"), blockedKey(RegionCN, "glm-5.2")
+				before, old := disk()[other], v.rt.blockedModels[other]
+				if before.IsZero() || old.IsZero() {
+					t.Fatal("对照模型未预置")
+				}
+				err, _ := wbPolicyCall(t, v, stream, tc.status, tc.body, nil)
+				var failure *core.Failure
+				if !errors.As(err, &failure) || (failure.Kind == core.FailureKindModelBlocked) != tc.block || !tc.block && (failure.Code != "11102" || failure.HTTPStatus() != 502) {
+					t.Errorf("模型失败映射错误 %v", err)
+				}
+				persisted := disk()
+				want := 1
+				if tc.block {
+					want = 2
+				}
+				if len(persisted) != want || persisted[key].IsZero() == tc.block || !persisted[other].Equal(before) || !v.rt.blockedModels[other].Equal(old) {
+					t.Error("隔离内容或时间被意外更改")
+				}
+				for _, rt := range []*runtime{v.rt, newRuntime(env)} {
+					got := rt.filterBlockedModels(RegionCN, []ModelInfo{{ID: "glm-5.2"}, {ID: "keep"}, {ID: "other"}})
+					if len(got) != 3-want || got[len(got)-1].ID != "keep" || !tc.block && got[0].ID != "glm-5.2" || len(rt.blockedModels) != want {
+						t.Errorf("隔离表或清单错误：%+v", got)
+					}
+				}
+			})
+		}
+	}
+}
 
 // TestTrialExpiryUsesFirstUse 验证试用期从首次使用起算，且没有使用记录时
 // 不设时钟（试用期尚未开始，模型应当继续可见）。

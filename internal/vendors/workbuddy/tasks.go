@@ -2782,6 +2782,8 @@ type Balance struct {
 	Total float64
 	// Enterprise 表示这份余额来自企业用量接口（不是个人资源包）。
 	Enterprise bool
+	// NoCredits 表示仅有非积分资源，不等同于真实的零余额。
+	NoCredits bool
 	// Packages 是套餐明细。
 	Packages []BalancePackage
 }
@@ -2796,7 +2798,7 @@ type BalancePackage struct {
 	Remain float64
 	// Total 是总量。
 	Total float64
-	// ExpireAt 是过期时刻（Unix 秒，0 表示不过期）。
+	// ExpireAt 是实际失效时刻（Unix 毫秒，0 表示日期未知）。
 	ExpireAt int64
 	// ResetAt 是周期回满时刻（Unix 秒，0 表示无周期）。
 	//
@@ -2819,14 +2821,17 @@ type billingResourceAccount struct {
 	//
 	// 请求体用 "Status": [0, 3] 同时取回两类，因此过滤必须在解析期做。
 	// 字段缺失时零值是 0，等价于「生效中」——上游改名不应把有效额度算没。
-	Status              int64  `json:"Status"`
-	CycleEndTime        string `json:"CycleEndTime"` // "2006-01-02 15:04:05"，空 = 无到期
-	CapacitySize        int64  `json:"CapacitySize"`
-	CapacityRemain      int64  `json:"CapacityRemain"`
-	CapacityUsed        int64  `json:"CapacityUsed"`
-	CycleCapacitySize   int64  `json:"CycleCapacitySize"`
-	CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
-	CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
+	Status              int64           `json:"Status"`
+	CapacityUnit        json.RawMessage `json:"CapacityUnit"`
+	DeductionEndTime    json.RawMessage `json:"DeductionEndTime"`
+	ExpiredTime         json.RawMessage `json:"ExpiredTime"`
+	CycleEndTime        string          `json:"CycleEndTime"` // 周期结束不是积分失效。
+	CapacitySize        int64           `json:"CapacitySize"`
+	CapacityRemain      int64           `json:"CapacityRemain"`
+	CapacityUsed        int64           `json:"CapacityUsed"`
+	CycleCapacitySize   int64           `json:"CycleCapacitySize"`
+	CycleCapacityRemain int64           `json:"CycleCapacityRemain"`
+	CycleCapacityUsed   int64           `json:"CycleCapacityUsed"`
 }
 
 // billingResourceResponse 是余额接口的响应结构。
@@ -2947,11 +2952,52 @@ func (c *Client) billingMeterJSON(cred *Credential, paths []string, body any) (j
 //
 // remain/total 是各套餐的**求和**（用户关心的是账号总量，不是单个套餐）。
 func parseBalance(payload billingResourceResponse) *Balance {
+	return parseBalanceAt(payload, time.Now())
+}
+
+func (account billingResourceAccount) isCredit() bool {
+	if len(account.CapacityUnit) == 0 {
+		return true
+	}
+	var unit *string
+	if json.Unmarshal(account.CapacityUnit, &unit) != nil || unit == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(*unit)) {
+	case "", "credit", "credits":
+		return true
+	}
+	return false
+}
+
+func (account billingResourceAccount) expiryMillis() int64 {
+	var numeric json.Number
+	if json.Unmarshal(account.DeductionEndTime, &numeric) == nil {
+		if ms, err := numeric.Int64(); err == nil && ms > 0 {
+			return ms
+		}
+	}
+	var wall string
+	if json.Unmarshal(account.ExpiredTime, &wall) == nil {
+		if t, err := time.ParseInLocation(packageEndLayout, strings.TrimSpace(wall), cstZone); err == nil && t.UnixMilli() > 0 {
+			return t.UnixMilli()
+		}
+	}
+	return 0
+}
+
+func parseBalanceAt(payload billingResourceResponse, now time.Time) *Balance {
 	balance := &Balance{}
 	for _, account := range payload.Response.Data.Accounts {
-		// 请求用 "Status": [0, 3] 同时取回生效包与历史死包：
-		// 把 Status 3 计入总额会让面板虚增数千点。
 		if account.Status != 0 {
+			continue
+		}
+		if !account.isCredit() {
+			balance.NoCredits = true
+			continue
+		}
+		expiry := account.expiryMillis()
+		if expiry > 0 && expiry <= now.UnixMilli() {
 			continue
 		}
 		remain, _, size := packageRemainUsed(account)
@@ -2962,9 +3008,10 @@ func parseBalance(payload billingResourceResponse) *Balance {
 			SubProductCode: strings.TrimSpace(account.SubProductCode),
 			Remain:         float64(remain),
 			Total:          float64(size),
-			ExpireAt:       parsePackageExpiry(account.CycleEndTime),
+			ExpireAt:       expiry,
 		})
 	}
+	balance.NoCredits = balance.NoCredits && len(balance.Packages) == 0
 	return balance
 }
 
@@ -3080,12 +3127,68 @@ func (c *Client) FetchQuota(cred *Credential) (*Balance, error) {
 	return c.FetchBalance(cred)
 }
 
+// balanceSnapshot 不持有客户端和凭证。读取时从原批次投影，不改变缓存中的切片。
+type balanceSnapshot struct {
+	region  Region
+	balance Balance
+}
+
+func (s balanceSnapshot) At(now time.Time) (*pluginapi.QuotaFetchResponse, []core.CreditExpiry, bool) {
+	balance := s.balance
+	if balance.Enterprise || balance.NoCredits {
+		response := buildQuotaResponse(s.region, &balance)
+		return &response, nil, !balance.NoCredits
+	}
+	balance.Remain, balance.Total, balance.Packages = 0, 0, nil
+	amounts := make(map[int64]float64)
+	for _, pkg := range s.balance.Packages {
+		if pkg.ExpireAt > 0 && pkg.ExpireAt <= now.UnixMilli() {
+			continue
+		}
+		balance.Packages = append(balance.Packages, pkg)
+		balance.Remain += pkg.Remain
+		balance.Total += pkg.Total
+		if pkg.Remain > 0 {
+			amounts[pkg.ExpireAt] += pkg.Remain
+		}
+	}
+	times := make([]int64, 0, len(amounts))
+	for ms := range amounts {
+		if ms != 0 {
+			times = append(times, ms)
+		}
+	}
+	sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
+	if amounts[0] > 0 {
+		times = append(times, 0)
+	}
+	var expiries []core.CreditExpiry
+	daily := make(map[string]float64)
+	for _, ms := range times {
+		e := core.CreditExpiry{Remain: amounts[ms]}
+		if ms > 0 {
+			at := time.UnixMilli(ms).In(cstZone)
+			e.Day, e.At = at.Format(time.DateOnly), at.Format(time.RFC3339Nano)
+		}
+		daily[e.Day] += e.Remain
+		expiries = append(expiries, e)
+	}
+	for i := range expiries {
+		expiries[i].DayTotal = daily[expiries[i].Day]
+	}
+	response := buildQuotaResponse(s.region, &balance)
+	return &response, expiries, true
+}
+
 // BuildQuotaResponse 把账号额度转成宿主的归一化额度结构。
 //
 // 结构层次：Summary 放关键数字（宿主的额度卡片直接读它），
 // Groups/Buckets 放明细（展开后看）。
 func BuildQuotaResponse(credential *Credential, balance *Balance) pluginapi.QuotaFetchResponse {
-	region := credential.Realm()
+	return buildQuotaResponse(credential.Realm(), balance)
+}
+
+func buildQuotaResponse(region Region, balance *Balance) pluginapi.QuotaFetchResponse {
 	plan := string(region)
 	planName := RealmDisplayName(region)
 	if balance.Enterprise {
@@ -3098,10 +3201,13 @@ func BuildQuotaResponse(credential *Credential, balance *Balance) pluginapi.Quot
 			Plan:     plan,
 			TierName: planName,
 		},
-		Summary: []pluginapi.QuotaMetric{
-			{Key: "credit_remain", Label: "剩余积分", Value: balance.Remain, Format: "number"},
-			{Key: "credit_total", Label: "总额度", Value: balance.Total, Format: "number"},
-		},
+	}
+	if balance.NoCredits {
+		return response
+	}
+	response.Summary = []pluginapi.QuotaMetric{
+		{Key: "credit_remain", Label: "剩余积分", Value: balance.Remain, Format: "number"},
+		{Key: "credit_total", Label: "总额度", Value: balance.Total, Format: "number"},
 	}
 	if balance.Total > 0 {
 		used := balance.Total - balance.Remain
@@ -3114,25 +3220,22 @@ func BuildQuotaResponse(credential *Credential, balance *Balance) pluginapi.Quot
 	if len(balance.Packages) > 0 {
 		// 同名包先合并：营销活动会下发一串同名的「裂变包」，每个 100/100，
 		// 不合并就是五条 100% 进度条，把真正在消耗的套餐挤到看不见。
-		// 合并按首次出现顺序，周期/到期时间取第一个非空值。
-		//
-		// 聚合键必须带上产品码：同一个名字在不同产品码下是两种额度，
-		// 只按名字合并会把分类重新抹平。
+		// 只合并同产品、同名、同一失效时刻的批次，保留首次出现顺序。
 		type packageKey struct {
 			subProductCode string
 			name           string
+			expireAt       int64
 		}
 		type packageAggregate struct {
-			remain   float64
-			total    float64
-			period   string
-			expireAt int64
-			resetAt  int64
+			remain  float64
+			total   float64
+			period  string
+			resetAt int64
 		}
 		order := make([]packageKey, 0, len(balance.Packages))
 		merged := make(map[packageKey]*packageAggregate, len(balance.Packages))
 		for _, pkg := range balance.Packages {
-			key := packageKey{subProductCode: pkg.SubProductCode, name: pkg.Name}
+			key := packageKey{subProductCode: pkg.SubProductCode, name: pkg.Name, expireAt: pkg.ExpireAt}
 			agg, ok := merged[key]
 			if !ok {
 				agg = &packageAggregate{}
@@ -3143,9 +3246,6 @@ func BuildQuotaResponse(credential *Credential, balance *Balance) pluginapi.Quot
 			agg.total += pkg.Total
 			if agg.period == "" {
 				agg.period = pkg.Period
-			}
-			if agg.expireAt == 0 {
-				agg.expireAt = pkg.ExpireAt
 			}
 			if agg.resetAt == 0 {
 				agg.resetAt = pkg.ResetAt
@@ -3169,9 +3269,10 @@ func BuildQuotaResponse(credential *Credential, balance *Balance) pluginapi.Quot
 			}
 			// 到期（作废）与回满（周期重置）分开取值：企业额度到点回满，
 			// 不能被展示成「即将过期」。
-			if agg.expireAt > 0 {
-				bucket.ResetTime = FormatUnixTime(agg.expireAt)
-			} else if agg.resetAt > 0 {
+			if key.expireAt > 0 {
+				bucket.Description += " · 到期 " + time.UnixMilli(key.expireAt).In(cstZone).Format(packageEndLayout+".999") + " (UTC+8)"
+			}
+			if agg.resetAt > 0 {
 				bucket.ResetTime = FormatUnixTime(agg.resetAt)
 			}
 			return bucket

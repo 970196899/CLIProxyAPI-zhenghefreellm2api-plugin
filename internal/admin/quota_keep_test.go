@@ -1,9 +1,148 @@
 package admin
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"freetier2api-plugin/internal/core"
+	"strings"
 	"testing"
+	"time"
 )
+
+type wbCachedVendor struct {
+	fakeVendor
+	r     core.Renewals
+	calls int
+}
+
+func (v *wbCachedVendor) Renewals() *core.Renewals { return &v.r }
+func (v *wbCachedVendor) Refresh(_ context.Context, c *core.Credential) (*core.Credential, bool, error) {
+	v.calls++
+	if v.calls > 2 {
+		panic("多余交换")
+	}
+	return &core.Credential{VendorID: v.ID(), Region: v.Region(), FileID: c.FileIDValue(), Token: c.TokenValue(), RefreshToken: []string{"rb", "rc"}[v.calls-1]}, true, nil
+}
+
+func TestWBQuotaStaleOverlay(t *testing.T) {
+	for _, mode := range []string{"clear", "newSuccess", "newBinding", "nextRevision", "lateSuccess", "transient"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			v := &wbCachedVendor{fakeVendor: fakeVendor{Meta: core.Meta{VendorID: "meter", VendorRegion: "cn"}}}
+			service := &Service{}
+			cache, ok := any(service).(interface {
+				quotaVersion(quotaResult) uint64
+				publishQuota(context.Context, quotaJob, quotaAttempt, uint64, quotaResult, error)
+				visibleQuota(core.Vendor, *core.Credential, string, time.Time) *quotaResult
+			})
+			if !ok {
+				t.Fatal("未按授权与成功版本复核额度发布")
+			}
+			old := &core.Credential{VendorID: v.ID(), Region: v.Region(), FileID: "account", Token: "a", RefreshToken: "ra"}
+			v.r.Bind(old)
+			job := quotaJob{entry: core.HostAuth{ID: "acct"}, credential: old, vendor: v}
+			base := job.identity()
+			now := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+			save := func(c *core.Credential, remain int64) {
+				q := base
+				if err := json.Unmarshal([]byte(`{"credit_available":true,"expiries":[{"remain":9}]}`), &q); err != nil {
+					t.Fatal(err)
+				}
+				q.OK, q.Remain, q.Total, q.FetchedAt = true, remain, 100, now.Format(time.RFC3339)
+				current, valid := v.r.Current(c)
+				if !valid {
+					t.Fatal("授权无效")
+				}
+				active := job
+				active.credential = c
+				cache.publishQuota(ctx, active, quotaAttempt{Request: current.Ticket}, cache.quotaVersion(base), q, nil)
+			}
+			save(old, 20)
+			first, _ := v.r.Current(old)
+			version := cache.quotaVersion(base)
+			if version == 0 {
+				t.Fatal("缺少成功版本")
+			}
+			if mode == "transient" {
+				cache.publishQuota(ctx, job, quotaAttempt{Request: first.Ticket}, version, base, errors.New("sensitive-marker"))
+				visible := cache.visibleQuota(v, old, "acct", now)
+				clean := service.getCachedQuota(v.ID(), "account", "acct")
+				if visible == nil || !visible.OK || !visible.Stale || visible.StaleReason == "" || strings.Contains(visible.StaleReason, "sensitive-marker") || clean == nil || clean.Stale || clean.FetchedAt != visible.FetchedAt {
+					t.Fatal("非实时标记丢失、泄露或污染干净缓存")
+				}
+				return
+			}
+			advance := func(c *core.Credential) core.RenewalResult {
+				next, err := v.r.Do(ctx, v, c, core.RenewalHost, func(core.RenewalResult) (core.SaveOutcome, error) {
+					return core.SaveOutcome{Hot: core.SaveHandedOff, Disk: core.SaveNA}, nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return next
+			}
+			second := advance(old)
+			pending := quotaAttempt{Request: first.Ticket, SameAccess: second.Ticket}
+			gate, done := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(done)
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return
+				}
+				if mode == "lateSuccess" {
+					late := base
+					late.OK = true
+					late.Remain = 999
+					cache.publishQuota(ctx, job, quotaAttempt{Request: first.Ticket}, version, late, nil)
+				} else {
+					cache.publishQuota(ctx, job, pending, version, base, core.NewPluginError("unauthorized", "401", 401))
+				}
+			}()
+			active := second.Credential
+			switch mode {
+			case "newSuccess":
+				save(active, 55)
+			case "newBinding":
+				active = &core.Credential{VendorID: v.ID(), Region: v.Region(), FileID: "account", Token: "z", RefreshToken: "rz"}
+				v.r.Bind(active)
+				if cache.visibleQuota(v, active, "acct", now) != nil {
+					t.Error("重绑继承旧数")
+				}
+				save(active, 55)
+			case "nextRevision":
+				active = advance(active).Credential
+			}
+			close(gate)
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			got := cache.visibleQuota(v, active, "acct", now)
+			if got == nil || got.Stale {
+				t.Fatal("缺少最终结论或误标旧数")
+			}
+			if mode == "clear" {
+				if got.OK || got.Remain != 0 || got.FetchedAt != "" {
+					t.Fatal("最终同 access 401 未清除旧数")
+				}
+				return
+			}
+			want := int64(20)
+			if mode == "newSuccess" || mode == "newBinding" {
+				want = 55
+			}
+			raw, _ := json.Marshal(got)
+			if !got.OK || got.Remain != want || got.FetchedAt != now.Format(time.RFC3339) || !strings.Contains(string(raw), `"expiries":[`) {
+				t.Errorf("旧查询覆盖后来的成功或丢失批次：%s", raw)
+			}
+		})
+	}
+}
 
 // 刷新失败时保留上次读数。
 //

@@ -53,6 +53,12 @@
   try { localStorage.removeItem("freetier-console-language"); } catch (e) {}
   var language = detectLanguage();
   var translations = {
+    "凭证健康": "Credential health", "未验证": "Unverified", "正常": "Healthy", "续期异常": "Renewal error", "需重新授权": "Reauthorization required", "网络异常": "Network error", "保存异常": "Save error", "宿主不可用": "Unavailable on host",
+    "最近续期": "Last renewal", "最近事件": "Recent events", "本次运行暂无事件": "No events this run", "最近成功": "Last success", "授权": "Authorization", "续期": "Renewal", "额度": "Quota", "对话": "Chat",
+    "授权已撤销": "Authorization revoked", "授权被拒绝": "Authorization rejected", "上游响应无效": "Invalid upstream response", "上游限流": "Upstream rate limit", "积分耗尽": "Credits exhausted", "模型不可用": "Model unavailable", "插件冷却": "Plugin cooldown", "空响应": "Empty response", "上游中止": "Upstream aborted", "读流中断": "Stream interrupted", "业务错误": "Upstream error", "上游不可用": "Upstream unavailable", "长度截断": "Length limit reached",
+    "恢复时间未知": "Recovery time unknown", "上游恢复": "Upstream recovery", "插件冷却至": "Plugin cooldown until", "次数": "Count", "来源": "Source", "宿主": "Host", "定时保活": "Scheduled", "手动保活": "Manual", "任务": "Task", "已轮换": "Rotated", "未轮换": "Not rotated",
+    "热更新": "Host update", "磁盘写入": "Disk write", "已保存": "Saved", "已交宿主": "Handed to host", "未变更": "Unchanged", "未执行": "Skipped", "不适用": "Not applicable", "续期失败": "Renewal failed", "其他账号成功": "Other accounts succeeded",
+    "未提供模型积分": "Model credits unavailable", "到期时间未知": "Unknown expiry", "到期积分": "Expiring credits", "小计": "Subtotal",
     "仍有 ": "Still probing ", " 个供应商正在探测模型，当前列表可能不完整。": " providers are still being probed; this list may be incomplete.",
     "正在读取模型清单…": "Loading model catalog…",
     "WorkBuddy / Qoder 账号、额度、模型与任务管理 · 本地零凭证存储": "WorkBuddy / Qoder accounts, quotas, models and tasks · No local credential storage",

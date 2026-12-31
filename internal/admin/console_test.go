@@ -1439,3 +1439,53 @@ var vendorNameByID = {};
 		t.Fatalf("node model selection behavioral test failed: %v\n%s", errRun, string(out))
 	}
 }
+
+func runWBAccountPage(t *testing.T, checks string) {
+	t.Helper()
+	page := Page("/plugins/zhenghefreellm")
+	section := func(from, to string) string {
+		i := strings.Index(page, from)
+		if i < 0 {
+			t.Fatalf("缺少 %s", from)
+		}
+		j := strings.Index(page[i:], to)
+		if j < 0 {
+			t.Fatalf("缺少 %s", to)
+		}
+		return page[i : i+j]
+	}
+	runConsoleBehavior(t, `const assert=require('node:assert/strict');
+function el(tag,s,cls){return {tag,style:{},children:[],attrs:{},className:cls||'',value:'',title:'',hidden:false,txt:s==null?'':String(s),
+ set textContent(v){this.children=[];this.txt=String(v)}, get textContent(){return this.txt+this.children.map(x=>x.textContent).join(' ')},
+ setAttribute(k,v){this.attrs[k]=String(v)}, getAttribute(k){return this.attrs[k]},appendChild(n){this.children.push(n);return n},addEventListener(k,f){this[k]=f}}}
+const host=el('div'),filter=el('input'),document={getElementById:k=>k==='accounts'?host:k==='accountFilter'?filter:null,createElement:t=>el(t),createTextNode:s=>el('text',s)};
+let language='zh',vendorsById={},vendorLabel=id=>id,vendorChipClass=()=>'',editableCell=o=>el('td',o.fallback()),setText=()=>{},syncScrollHints=()=>{},pill=s=>el('span',s),claimButtonSpec=()=>null,shortReason=s=>s,pendingQuota=()=>0;
+function cellWith(n){let cell=el('td');cell.appendChild(n);return cell}
+function api(){throw Error('展开事件不能发请求')}
+function nodes(n){return [n,...n.children.flatMap(nodes)]}
+function render(list){renderAccounts({accounts:list});return host.children[0].children}
+const account={vendor_id:'workbuddycn',realm:'cn',file_id:'a',auth_id:'one',native_label:'same',supports_checkin:true};
+`+section("  var translations = {", "  if (language === \"en\") {")+section("  var lastStatus = null;", "  function loadStatus(")+checks)
+}
+
+func TestWBPanelEventsDOM(t *testing.T) {
+	runWBAccountPage(t, `
+const now='2031-01-05T12:01:02Z';
+const d={account:'opaque',health:'reauthorize',host_unavailable:true,success:{quota:now},last_renewal:{at:now,stage:'renewal',reason:'save_error',source:'manual',rotated:true,save:{hot:'saved',disk:'failed'}},events:[
+ {stage:'chat',reason:'model_unavailable',model:'glm-5.2',count:3,at:now,code:'11102',message:'PRIVATE-WB',requestId:'PRIVATE-WB'},
+ {stage:'renewal',reason:'save_error',at:'2031-01-01T09:00:00Z',source:'host',save:{hot:'handed_off',disk:'not_applicable'},count:1,raw:'PRIVATE-WB'}]};
+const a={...account,diagnostics:d,checkin_history:[{status:'success',run_at:now}]};
+const b={...account,file_id:'b',auth_id:'two',disabled:true,diagnostics:{health:'unverified',events:[]}};
+let rows=render([a,b]);assert.equal(rows[0].children.length,8);
+let first=rows[1];for(const label of ['启用','凭证健康','需重新授权','宿主不可用','最近续期','保存异常']) assert(first.textContent.includes(label),label);
+let btn=nodes(first).find(n=>n.tag==='button' && n.textContent.includes('最近事件'));assert(btn);let history=nodes(first).find(n=>n.tag==='button' && n.textContent.includes('历史'));assert(history);
+const detail=rows.find(n=>n.textContent.includes('glm-5.2'));assert(detail.hidden);assert.equal(detail.children[0].colSpan,8);btn.click();assert(!detail.hidden);assert.equal(btn.attrs['aria-expanded'],'true');
+for(const label of ['模型不可用','恢复时间未知','3','已交宿主','额度','11102']) assert(detail.textContent.includes(label),label);
+assert(detail.textContent.indexOf('模型不可用')<detail.textContent.indexOf('保存异常'));
+history.click();assert(!detail.hidden);btn.click();assert(detail.hidden);
+assert(!nodes(host).some(n=>[n.title,n.textContent,JSON.stringify(n.attrs)].join().includes('PRIVATE-WB')));
+filter.value='two';rows=render([a,b]);assert(!host.textContent.includes('glm-5.2'));assert(host.textContent.includes('本次运行暂无事件'));assert(rows[1].textContent.includes('停用'));
+filter.value='';language='en';rows=render([{...a,diagnostics:{health:'unverified',events:[]}}]);assert(!host.textContent.includes('glm-5.2'));assert(host.textContent.includes('Recent events'));assert(host.textContent.includes('Unverified'));
+rows=render([account]);assert.equal(rows.length,2);assert(!host.textContent.includes('Recent events'));
+`)
+}

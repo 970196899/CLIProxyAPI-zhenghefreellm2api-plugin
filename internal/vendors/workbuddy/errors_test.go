@@ -1,6 +1,7 @@
 package workbuddy
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -241,5 +242,25 @@ func TestChannelRejectedFallsBackToRawBody(t *testing.T) {
 	}
 	if !strings.Contains(failure.Msg, "Illegal API invocation from an unapproved channel") {
 		t.Fatalf("message %q must keep the raw body", failure.Msg)
+	}
+}
+
+func TestWBEvidenceRevocation(t *testing.T) {
+	for _, tc := range []struct{ name, body, reason string }{
+		{"numeric", `{"code":12153}`, "revoked"}, {"nested", `{"error":{"code":"12153"}}`, "revoked"},
+		{"message", `{"msg":"Offline user session not found"}`, "revoked"}, {"explicit", `{"error":{"message":"Session has been revoked"}}`, "revoked"},
+		{"plain", `{"msg":"Unauthorized"}`, "rejected"}, {"marker", `{"requestId":"12153","msg":"reference 12153","data":{"code":12153}}`, "rejected"},
+		{"fake", `{"requestId":"session revoked","msg":"not revoked"}`, "rejected"},
+		{"missing", "refresh failed: no accessToken in response — re-login required", "rejected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := diagnoseWB(Classify(401, tc.body))
+			if e.Reason != tc.reason {
+				t.Fatalf("错误归因 %+v", e)
+			}
+		})
+	}
+	if diagnoseWB(context.DeadlineExceeded).Reason != "network" || diagnoseWB(context.Canceled).Reason != "canceled" {
+		t.Error("超时与取消混淆")
 	}
 }

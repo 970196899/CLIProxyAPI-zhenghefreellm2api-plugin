@@ -25,6 +25,7 @@ const authJSONTTL = 10 * time.Second
 
 // authJSONEntry 是一条缓存记录。
 type authJSONEntry struct {
+	fileID   string
 	raw      []byte
 	filePath string
 	path     string    // 来源文件路径（用于失效判定）
@@ -34,10 +35,13 @@ type authJSONEntry struct {
 
 // authJSONCache 是带 TTL 的凭证原文缓存（并发安全）。
 type authJSONCache struct {
-	mu      sync.Mutex
-	entries map[string]authJSONEntry
-	ttl     time.Duration
-	now     func() time.Time
+	mu          sync.Mutex
+	entries     map[string]authJSONEntry
+	sequence    uint64
+	resetAt     uint64
+	invalidated map[string]uint64
+	ttl         time.Duration
+	now         func() time.Time
 }
 
 // newAuthJSONCache 构造缓存；ttl <= 0 时使用默认值。
@@ -46,9 +50,10 @@ func newAuthJSONCache(ttl time.Duration) *authJSONCache {
 		ttl = authJSONTTL
 	}
 	return &authJSONCache{
-		entries: map[string]authJSONEntry{},
-		ttl:     ttl,
-		now:     time.Now,
+		entries:     map[string]authJSONEntry{},
+		invalidated: make(map[string]uint64),
+		ttl:         ttl,
+		now:         time.Now,
 	}
 }
 
@@ -83,13 +88,51 @@ func (c *authJSONCache) get(key, path string, modTime time.Time) (authJSONEntry,
 	return copied, true
 }
 
-// put 写入一条缓存记录。
+// 读取前取序号，此时即使还不知道索引对应的文件名，也能在回填时核验。
+func (p *Pool) ReadVersion() uint64 {
+	c := p.authJSON
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sequence
+}
+
+func (p *Pool) ReadValid(fileID string, version uint64) bool {
+	c := p.authJSON
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return version >= c.resetAt && version >= c.invalidated[fileID]
+}
+
+// InvalidateAccount 在账号提交区调用，连同尚未回填的读取一起失效。
+func (p *Pool) InvalidateAccount(fileID string) {
+	if p == nil || p.authJSON == nil || fileID == "" {
+		return
+	}
+	c := p.authJSON
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sequence++
+	c.invalidated[fileID] = c.sequence
+	for key, entry := range c.entries {
+		if entry.fileID == fileID {
+			delete(c.entries, key)
+		}
+	}
+}
+
 func (c *authJSONCache) put(key, path string, modTime time.Time, raw []byte, filePath string) {
-	if c == nil || key == "" || len(raw) == 0 {
+	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.putLocked(key, path, modTime, raw, filePath, "")
+}
+
+func (c *authJSONCache) putLocked(key, path string, modTime time.Time, raw []byte, filePath, fileID string) {
+	if key == "" || len(raw) == 0 {
+		return
+	}
 	// 账号会被删除/改名，对应的键再也取不到，只能靠这里顺手清理，避免
 	// 长期运行后 map 只增不减（条目本身很小，但没上限就是泄漏）。
 	if len(c.entries) > 256 {
@@ -101,6 +144,7 @@ func (c *authJSONCache) put(key, path string, modTime time.Time, raw []byte, fil
 		}
 	}
 	c.entries[key] = authJSONEntry{
+		fileID:   fileID,
 		raw:      append([]byte(nil), raw...),
 		filePath: filePath,
 		path:     path,
@@ -116,6 +160,9 @@ func (c *authJSONCache) reset() {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.sequence++
+	c.resetAt = c.sequence
+	clear(c.invalidated)
 	c.entries = map[string]authJSONEntry{}
 }
 

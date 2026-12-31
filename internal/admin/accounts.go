@@ -71,8 +71,9 @@ func checkinFlags(record *state.CheckinRecord, today string) (confirmed bool, pe
 
 // accountSummary 是账号概览条目（不含凭证）。
 type accountSummary struct {
-	AuthID    string `json:"auth_id"`
-	AuthIndex string `json:"auth_index"`
+	Diagnostics *core.AccountDiagnostics `json:"diagnostics,omitempty"`
+	AuthID      string                   `json:"auth_id"`
+	AuthIndex   string                   `json:"auth_index"`
 	// FileID 是账号身份（凭据文件名去 .json）：别名的键，也是页面向
 	// /accounts/alias 提交的唯一标识。头两个字段（host 的 auth_id /
 	// auth_index）会随宿主重扫变化，不能拿来当键。
@@ -193,6 +194,14 @@ func (s *Service) listAccountSummaries(ctx context.Context, callbackID string) [
 			SupportsQuota:   supportsQuota(vendor),
 			SupportsClaim:   supportsClaim(vendor),
 		}
+		// 只使用加载本行时已核实的授权，不能凭文件名读到重绑后的另一份诊断。
+		if p, ok := vendor.(core.RenewalProvider); ok {
+			if events := p.Renewals().Events(credential); events != nil {
+				diagnostics := events.Snapshot()
+				diagnostics.HostUnavailable = entry.Unavailable
+				summary.Diagnostics = &diagnostics
+			}
+		}
 		var modTime time.Time
 		if !entry.ModTime.IsZero() {
 			modTime = entry.ModTime
@@ -225,13 +234,12 @@ func (s *Service) listAccountSummaries(ctx context.Context, callbackID string) [
 		// 只有支持额度查询的供应商才读取额度缓存。不支持额度的账号（Cline
 		// ZEN、Cline 等）不该显示任何「剩余 / 总额」，即便缓存里存在同名字段。
 		if supportsQuota(vendor) {
-			if q := s.getCachedQuota(vendor.ID(), uid, summary.AuthID); q != nil {
+			if q := s.visibleQuota(vendor, credential, summary.AuthID, time.Now()); q != nil {
 				summary.Quota = q
-				// A successful quota read proves the credential is usable even when
-				// the host retained a stale runtime error from an earlier request.
-				// Do not mutate host auth state; only avoid displaying a contradictory
-				// error in this plugin's account overview.
-				summary.Status = displayedAccountStatus(summary.Status, q.OK)
+				// 额度成功不代表对话或续期成功。没有独立诊断的供应商保留原展示规则。
+				if _, participates := vendor.(core.RenewalProvider); !participates {
+					summary.Status = displayedAccountStatus(summary.Status, q.OK)
+				}
 			}
 		}
 		out = append(out, summary)
@@ -390,21 +398,91 @@ func (s *Service) handleAccountDeleteRequest(req pluginapi.ManagementRequest) pl
 }
 
 func (s *Service) deleteAuthFile(ctx context.Context, callbackID string, entry core.HostAuth) error {
-	raw, filePath, okRaw := hostbridge.AuthJSONAndPath(ctx, callbackID, entry.AuthIndex)
-	if !okRaw {
+	return s.editAuthFile(ctx, callbackID, entry, func(path string, raw []byte, r *core.Renewals) error {
+		if errRemove := os.Remove(path); errRemove != nil {
+			return fmt.Errorf("删除文件失败：%w", errRemove)
+		}
+		if r != nil {
+			r.Retire(hostbridge.AccountIdentity(entry))
+		}
+		s.purgeAccountState(raw, filepath.Base(path))
+		logger.Info("已删除授权文件 %s（供应商=%s）", filepath.Base(path),
+			credentialVendorLabel(s.registry, raw, filepath.Base(path)))
+		return nil
+	})
+}
+
+// 启停和删除先确定提交区，进入后重新读取原件。宿主和磁盘都可能落后一次轮换，
+// 但不能改动另一次授权的文件，或把已知退役的令牌重新写回。
+func (s *Service) editAuthFile(ctx context.Context, callbackID string, entry core.HostAuth, edit func(string, []byte, *core.Renewals) error) error {
+	raw, path, ok := hostbridge.AuthJSONAndPath(ctx, callbackID, entry.AuthIndex)
+	if !ok {
 		return fmt.Errorf("读取凭证失败，无法确认归属")
 	}
-	targetPath, errSafe := safeAuthFilePath(s.registry, entry, raw, core.FirstNonEmpty(filePath, entry.Path))
-	if errSafe != nil {
-		return errSafe
+	id := hostbridge.AccountIdentity(entry)
+	before, parsed := s.registry.ParseCredential(raw, id, nil)
+	if !parsed {
+		return fmt.Errorf("读取凭证失败，无法确认归属")
 	}
-	if errRemove := os.Remove(targetPath); errRemove != nil {
-		return fmt.Errorf("删除文件失败：%w", errRemove)
+	v, _ := s.registry.ByID(before.VendorIDValue())
+	provider, participates := core.As[core.RenewalProvider](v)
+	if !participates {
+		target, err := safeAuthFilePath(s.registry, entry, raw, core.FirstNonEmpty(path, entry.Path))
+		if err != nil {
+			return err
+		}
+		return edit(target, raw, nil)
 	}
-	s.purgeAccountState(raw, filepath.Base(targetPath))
-	logger.Info("已删除授权文件 %s（供应商=%s）", filepath.Base(targetPath),
-		credentialVendorLabel(s.registry, raw, filepath.Base(targetPath)))
-	return nil
+	r := provider.Renewals()
+	return r.WithWrite(ctx, id, func() error {
+		fresh, filePath, ok := hostbridge.AuthJSONAndPath(ctx, callbackID, entry.AuthIndex)
+		if !ok {
+			return core.ErrRenewalStale
+		}
+		target, err := safeAuthFilePath(s.registry, entry, fresh, core.FirstNonEmpty(filePath, entry.Path))
+		if err != nil {
+			return err
+		}
+		if core.FileIDFromFileName(filepath.Base(target)) != id {
+			return core.ErrRenewalStale
+		}
+		disk, err := os.ReadFile(target)
+		if err != nil {
+			return err
+		}
+		hostCred, _ := s.registry.ParseCredential(fresh, id, nil)
+		fileCred, _ := s.registry.ParseCredential(disk, id, nil)
+		current, known := r.Current(before)
+		if !known && auth.SameSnapshot(before, hostCred) && auth.SameSnapshot(hostCred, fileCred) {
+			if r.Bind(hostCred) == 0 {
+				return core.ErrRenewalStale
+			}
+			current, known = r.Current(before)
+		}
+		if !known {
+			return core.ErrRenewalStale
+		}
+		for _, c := range []*core.Credential{hostCred, fileCred} {
+			if got, ok := r.Current(c); !ok || got.Ticket != current.Ticket {
+				return core.ErrRenewalStale
+			}
+		}
+		if !auth.SameSnapshot(fileCred, current.Credential) {
+			merger, ok := core.As[core.StorageMerger](v)
+			if !ok {
+				return core.ErrRenewalStale
+			}
+			disk, err = merger.MergeStorageJSON(disk, current.Credential)
+			if err != nil {
+				return err
+			}
+		}
+		if err := edit(target, disk, r); err != nil {
+			return err
+		}
+		s.pool.InvalidateAccount(id)
+		return nil
+	})
 }
 
 // purgeAccountState 清掉被删账号在 state.json 里的残留。
@@ -446,24 +524,18 @@ func credentialVendorLabel(registry *core.Registry, raw []byte, fileName string)
 // 同时更新磁盘与内存注册表；不可用时才直接写盘，让宿主自己扫到。校验与删除
 // 同源——先确认这份凭证属于本插件、路径是可写的普通 .json。
 func (s *Service) setAuthDisabled(ctx context.Context, callbackID string, entry core.HostAuth, disabled bool) error {
-	raw, filePath, okRaw := hostbridge.AuthJSONAndPath(ctx, callbackID, entry.AuthIndex)
-	if !okRaw {
-		return fmt.Errorf("读取凭证失败，无法确认归属")
-	}
-	targetPath, errSafe := safeAuthFilePath(s.registry, entry, raw, core.FirstNonEmpty(filePath, entry.Path))
-	if errSafe != nil {
-		return errSafe
-	}
-	updated, errUpdate := setCredentialDisabled(raw, disabled)
-	if errUpdate != nil {
-		return errUpdate
-	}
-	if errSave := s.saveAuthFile(callbackID, filepath.Base(targetPath), updated); errSave != nil {
-		return errSave
-	}
-	logger.Info("授权文件 %s 停用=%t（供应商=%s）", filepath.Base(targetPath), disabled,
-		credentialVendorLabel(s.registry, raw, filepath.Base(targetPath)))
-	return nil
+	return s.editAuthFile(ctx, callbackID, entry, func(targetPath string, raw []byte, _ *core.Renewals) error {
+		updated, errUpdate := setCredentialDisabled(raw, disabled)
+		if errUpdate != nil {
+			return errUpdate
+		}
+		if errSave := s.saveAuthFile(callbackID, filepath.Base(targetPath), updated); errSave != nil {
+			return errSave
+		}
+		logger.Info("授权文件 %s 停用=%t（供应商=%s）", filepath.Base(targetPath), disabled,
+			credentialVendorLabel(s.registry, raw, filepath.Base(targetPath)))
+		return nil
+	})
 }
 
 type accountAddRequest struct {
@@ -498,12 +570,24 @@ func (s *Service) handleAccountAddRequest(req pluginapi.ManagementRequest) plugi
 	seed := label
 	if credentialJSON != "" {
 		// 原生凭证 JSON：补 vendor 归属字段后原样落盘，交给供应商 Parse 归一。
-		var doc map[string]any
-		if err := json.Unmarshal([]byte(credentialJSON), &doc); err != nil || doc == nil {
+		var document any
+		if _, ok := core.As[core.RenewalProvider](vendor); ok {
+			var doc map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(credentialJSON), &doc); err == nil && doc != nil {
+				doc[core.VendorKey], _ = json.Marshal(vendor.ID())
+				document = doc
+			}
+		} else {
+			var doc map[string]any
+			if err := json.Unmarshal([]byte(credentialJSON), &doc); err == nil && doc != nil {
+				doc[core.VendorKey] = vendor.ID()
+				document = doc
+			}
+		}
+		if document == nil {
 			return JSONResponse(http.StatusBadRequest, map[string]any{"ok": false, "error": "credential_json 不是合法的 JSON 对象"})
 		}
-		doc[core.VendorKey] = vendor.ID()
-		encoded, errMarshal := json.MarshalIndent(doc, "", "  ")
+		encoded, errMarshal := json.MarshalIndent(document, "", "  ")
 		if errMarshal != nil {
 			return JSONResponse(http.StatusInternalServerError, map[string]any{"ok": false, "error": errMarshal.Error()})
 		}
@@ -540,7 +624,33 @@ func (s *Service) handleAccountAddRequest(req pluginapi.ManagementRequest) plugi
 		return JSONResponse(http.StatusBadRequest, map[string]any{"ok": false, "error": errLimit.Error()})
 	}
 
-	if errSave := s.saveAuthFile(callbackID, fileName, rawJSON); errSave != nil {
+	save := func() error { return s.saveAuthFile(callbackID, fileName, rawJSON) }
+	var errSave error
+	if provider, ok := core.As[core.RenewalProvider](vendor); ok {
+		credential, err := vendor.Parse(hostbridge.AlignCredentialUID(rawJSON, fileName), fileName)
+		if err != nil {
+			return JSONResponse(http.StatusBadRequest, map[string]any{"ok": false, "error": "账号凭证无效"})
+		}
+		id := credential.FileIDValue()
+		r := provider.Renewals()
+		errSave = r.WithWrite(ctx, id, func() error {
+			if current, ok := r.Current(credential); ok && !auth.SameSnapshot(current.Credential, credential) {
+				return core.ErrRenewalStale
+			}
+			if err := save(); err != nil {
+				return err
+			}
+			s.pool.InvalidateAccount(id)
+			if r.Bind(credential) == 0 {
+				return core.ErrRenewalStale
+			}
+			r.Events(credential).Record(core.SafeEvent{Stage: "authorization", Reason: "success"})
+			return nil
+		})
+	} else {
+		errSave = save()
+	}
+	if errSave != nil {
 		return JSONResponse(http.StatusInternalServerError, map[string]any{"ok": false, "error": errSave.Error()})
 	}
 	logger.Info("已为供应商 %s 添加授权文件 %s", fileName, vendor.ID())

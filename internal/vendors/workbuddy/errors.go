@@ -1,9 +1,13 @@
 package workbuddy
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -88,6 +92,45 @@ var (
 	softRateTimeLayout  = "2006-01-02 15:04:05"
 	retryAfterSanityCap = 2 * time.Hour
 )
+
+// 仅在计费查询边界将宿主桥明确的 401 交给现有凭证重试逻辑。
+func meterRPCError(err error) error {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var timeout interface{ Timeout() bool }
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return err
+	}
+	if strings.Contains(err.Error(), "host_call_failed") || strings.Contains(err.Error(), "host.http.do") {
+		if core.IsAuthExpired(core.ToPluginError(err)) {
+			return &core.Failure{Kind: core.FailureKindCredential, Status: http.StatusUnauthorized, Msg: "额度查询授权失效"}
+		}
+	}
+	return err
+}
+
+// 只认信封本身或 error 对象中的独立业务码，不递归查找 data 或请求标识。
+func meterCreditFailure(status int, body []byte) *core.Failure {
+	if status != http.StatusOK {
+		return nil
+	}
+	var envelope struct {
+		Code  json.RawMessage
+		Error json.RawMessage
+	}
+	if json.Unmarshal(body, &envelope) != nil {
+		return nil
+	}
+	var nested struct{ Code json.RawMessage }
+	_ = json.Unmarshal(envelope.Error, &nested)
+	for _, code := range []json.RawMessage{envelope.Code, nested.Code} {
+		if string(code) == "14018" || string(code) == `"14018"` {
+			return &core.Failure{Kind: core.FailureKindHardCredit, Status: http.StatusPaymentRequired, Code: "14018", Msg: "积分已耗尽"}
+		}
+	}
+	return nil
+}
 
 // Classify 按状态码与响应体判定错误类别。
 //
@@ -179,8 +222,52 @@ func Classify(status int, body string) *core.Failure {
 	return &core.Failure{Kind: core.FailureKindNone, Status: status, Msg: body}
 }
 
-// A successful HTTP handshake can still carry an explicit credit error in SSE.
-// Other error frames retain their existing handling.
+// 只提取信封及其 error 对象的业务字段，不检查正文、工具参数或请求标识。
+func envelopeCode(fields map[string]any) string {
+	nested, _ := fields["error"].(map[string]any)
+	for _, obj := range []map[string]any{nested, fields} {
+		for _, key := range []string{"code", "errCode", "error_code"} {
+			var code string
+			switch v := obj[key].(type) {
+			case float64:
+				code = strconv.FormatFloat(v, 'f', -1, 64)
+			case string:
+				code = strings.TrimSpace(v)
+			}
+			if code != "" && code != "0" {
+				return code
+			}
+		}
+	}
+	return ""
+}
+
+func chatFrameFailure(payload string, sse, event bool, hint func(string) string) *core.Failure {
+	var fields map[string]any
+	_ = json.Unmarshal([]byte(payload), &fields)
+	code := envelopeCode(fields)
+	_, hasError := fields["error"]
+	if !event && code == "" && (!hasError || fields["error"] == nil || fields["error"] == "" || fields["error"] == false) {
+		return nil
+	}
+	// 只有原来就触发积分冷却的 SSE 错误帧进入原策略。
+	if sse && isErrorFrame(payload) {
+		if failure := creditStreamError(payload); failure != nil {
+			return failure
+		}
+	}
+	kind := core.FailureKindServer
+	if code == modelBlockCode {
+		kind = core.FailureKindClient
+	}
+	return &core.Failure{Kind: kind, Status: http.StatusBadGateway, Code: code, Msg: attachHint(payload, hint)}
+}
+
+func chatCanceled(ctx context.Context, err error) bool {
+	return !errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) && (errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled))
+}
+
+// 沿用原有 SSE 积分耗尽分类。
 func creditStreamError(payload string) *core.Failure {
 	if !strings.Contains(payload, "14018") {
 		return nil
@@ -408,4 +495,114 @@ func scanBusinessCode(value any, want string) bool {
 		}
 	}
 	return false
+}
+
+// 只在协议边界查看错误对象，交给通用事件模块的只有固定值。
+func diagnoseWB(err error) core.SafeEvent {
+	e := core.SafeEvent{Reason: "business"}
+	if err == nil {
+		e.Reason = "success"
+		return e
+	}
+	if errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		e.Reason = "canceled"
+		return e
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		e.Reason = "network"
+		return e
+	}
+	if IsEmptyStreamError(err) {
+		e.Reason = "empty"
+		return e
+	}
+	if errors.Is(err, errChatRead) || errors.Is(err, io.ErrUnexpectedEOF) {
+		e.Reason = "interrupted"
+		return e
+	}
+	var f *core.Failure
+	if !errors.As(err, &f) {
+		var u *url.Error
+		if errors.As(err, &u) || errors.Is(err, io.EOF) {
+			e.Reason = "network"
+		}
+		return e
+	}
+	var fields map[string]any
+	_ = json.Unmarshal([]byte(f.Msg), &fields)
+	code := envelopeCode(fields)
+	if code == "" {
+		code = f.Code
+	}
+	e.Code = core.SafeEventCode(code)
+	if e.Code == "" && f.Status >= 400 {
+		e.Code = core.SafeEventCode(strconv.Itoa(f.Status))
+	}
+	if f.ResetAt.After(time.Now()) {
+		e.RecoverAt = f.ResetAt
+	} else if f.RetryWait > 0 {
+		e.RecoverAt = time.Now().Add(f.RetryWait)
+	}
+	switch {
+	case code == "12153" || explicitSessionRevoked(fields, f.Msg):
+		e.Reason = "revoked"
+	case code == "abort":
+		e.Reason = "aborted"
+	case code == "11102" || f.Kind == core.FailureKindModelBlocked:
+		e.Reason = "model_unavailable"
+	case code == "14018" || f.Kind == core.FailureKindHardCredit:
+		e.Reason = "exhausted"
+	case code == "6004" || f.Kind == core.FailureKindSoftRate:
+		e.Reason = "rate_limited"
+	case f.Status == http.StatusUnauthorized || f.Status == http.StatusForbidden:
+		e.Reason = "rejected"
+	case f.Kind == core.FailureKindServer && f.Status == 0:
+		e.Reason = "network"
+	}
+	return e
+}
+
+func explicitSessionRevoked(fields map[string]any, body string) bool {
+	match := func(s string) bool {
+		s = strings.ToLower(strings.Trim(strings.TrimSpace(s), ".。!！"))
+		switch s {
+		case "offline user session not found", "session revoked", "session has been revoked", "the session has been revoked", "user session has been revoked", "会话已撤销", "会话已被撤销", "登录会话已撤销", "登录会话已被撤销":
+			return true
+		}
+		return false
+	}
+	if fields == nil {
+		return match(body)
+	}
+	nested, _ := fields["error"].(map[string]any)
+	for _, obj := range []map[string]any{fields, nested} {
+		for _, key := range []string{"message", "msg", "error", "error_description"} {
+			if s, ok := obj[key].(string); ok && match(s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// 协议层已经丢弃原始载荷时仍能区分缺失令牌与明确撤销，宿主继续使用原错误。
+type invalidRefresh struct {
+	cause    error
+	evidence core.SafeEvent
+}
+
+func (e *invalidRefresh) Error() string { return e.cause.Error() }
+func (e *invalidRefresh) Unwrap() error { return e.cause }
+func (*adapter) RenewalEvent(err error) core.SafeEvent {
+	var bad *invalidRefresh
+	if errors.As(err, &bad) {
+		return bad.evidence
+	}
+	e := diagnoseWB(err)
+	if errors.Is(err, core.ErrRenewalSave) {
+		e.Reason = "save_error"
+	} else if e.Reason == "interrupted" {
+		e.Reason = "network"
+	}
+	return e
 }

@@ -140,7 +140,11 @@ func (a *App) Registry() *core.Registry { return a.registry }
 func (a *App) Model() *admin.Catalog { return a.models }
 
 // taskDeps 实现 tasks.Deps。
-type taskDeps struct{ app *App }
+type taskDeps struct {
+	app *App
+	// 只在本次续期的副本上保留已确认同链的磁盘代次，不跨请求缓存。
+	confirmedDisk *core.Credential
+}
 
 func (d taskDeps) Registry() *core.Registry          { return d.app.registry }
 func (d taskDeps) Pool() *auth.Pool                  { return d.app.pool }
@@ -148,6 +152,15 @@ func (d taskDeps) Config() tasks.Config              { return taskConfig(d.app.C
 func (d taskDeps) State() state.State                { return d.app.SnapshotState() }
 func (d taskDeps) MutateState(fn func(*state.State)) { d.app.MutateState(fn) }
 func (d taskDeps) Now() time.Time                    { return d.app.now() }
+
+func (d taskDeps) PrepareRenewal(item auth.Account) tasks.RenewalSaver {
+	d.confirmedDisk = d.app.confirmRenewalDisk(item)
+	return d
+}
+
+func (d taskDeps) SaveRenewal(ctx context.Context, callbackID string, item auth.Account, next *core.Credential) core.SaveOutcome {
+	return d.app.saveRenewal(ctx, callbackID, item, next, d.confirmedDisk)
+}
 
 // SaveRefreshedCredential 复用组合根里的凭证写回实现（merge → host.auth.save → 落盘）。
 func (d taskDeps) SaveRefreshedCredential(ctx context.Context, callbackID string, vendor core.Vendor,

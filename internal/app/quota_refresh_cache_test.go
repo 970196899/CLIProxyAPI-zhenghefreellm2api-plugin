@@ -11,8 +11,101 @@ import (
 	"testing"
 	"time"
 
+	"encoding/json"
+	"freetier2api-plugin/cpasdk/pluginabi"
+	"freetier2api-plugin/cpasdk/pluginapi"
 	"freetier2api-plugin/internal/core"
+	"freetier2api-plugin/internal/hostbridge"
+	"strings"
 )
+
+func TestWBIdentityCacheFence(t *testing.T) {
+	for _, mode := range []string{"rebind", "rotate", "uid"} {
+		t.Run(mode, func(t *testing.T) {
+			a, err := New(Options{Factories: BuiltinFactories()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			v, _ := a.registry.ByID("workbuddycn")
+			r := v.(core.RenewalProvider).Renewals()
+			const id = "workbuddycn-full"
+			const raw = `{"vendor":"workbuddycn","accessToken":"a","refreshToken":"ra","uid":"user"}`
+			old, _ := v.Parse([]byte(raw), id)
+			r.Bind(old)
+			next := strings.NewReplacer(`"a"`, `"b"`, `"ra"`, `"rb"`).Replace(raw)
+			if mode == "uid" {
+				next = strings.Replace(next, "user", "second", 1)
+			}
+			fresh, _ := v.Parse([]byte(next), id)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			read, release := make(chan struct{}), make(chan struct{})
+			count := 0
+			hostbridge.Configure(func(_ string, method string, payload any) (json.RawMessage, error) {
+				switch method {
+				case pluginabi.MethodHostAuthList:
+					return json.Marshal([]core.HostAuth{{AuthIndex: "idx", ID: "short", Name: id + ".json", Provider: core.ProviderKey}})
+				case pluginabi.MethodHostHTTPDo:
+					return json.Marshal(map[string]any{"StatusCode": 200, "Body": []byte(next)})
+				case pluginabi.MethodHostAuthGet:
+					count++
+					if count > 4 {
+						panic("意外回源次数")
+					}
+					body := next
+					if count == 1 {
+						close(read)
+						select {
+						case <-release:
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+						body = raw
+					}
+					return json.Marshal(pluginapi.HostAuthGetResponse{JSON: json.RawMessage(body)})
+				}
+				panic("非预期请求")
+			})
+			defer hostbridge.Configure(nil)
+			done := make(chan struct{})
+			go func() { defer close(done); _, _ = a.credentialForAuth(ctx, "", nil, "idx", nil) }()
+			select {
+			case <-read:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if mode == "rotate" {
+				_, err = r.Do(ctx, v, old, core.RenewalHost, func(core.RenewalResult) (core.SaveOutcome, error) {
+					return core.SaveOutcome{Hot: core.SaveHandedOff}, nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				r.Bind(fresh)
+			}
+			a.storeCredential("other", &core.Credential{Token: "unchanged"})
+			close(release)
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if c, ok := a.cachedCredential("idx"); ok && c.TokenValue() != "b" {
+				t.Error("旧查询写回已过期的令牌")
+			}
+			if _, ok := a.cachedCredential("other"); !ok {
+				t.Error("波及其他账号")
+			}
+			for _, alias := range []string{"short", "idx", id + ".json", id} {
+				c, err := a.credentialForAuth(ctx, "", []byte(next), alias, nil)
+				if err != nil || c.FileIDValue() != id {
+					t.Errorf("标识 %s 未归一: %v", alias, err)
+				}
+			}
+		})
+	}
+}
 
 func TestStoreCredentialOverwritesCachedToken(t *testing.T) {
 	application := &App{credentialCache: make(map[string]credentialCacheEntry)}

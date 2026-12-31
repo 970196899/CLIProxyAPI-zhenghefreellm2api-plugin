@@ -6,8 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"freetier2api-plugin/cpasdk/pluginabi"
 	"freetier2api-plugin/cpasdk/pluginapi"
@@ -16,6 +22,240 @@ import (
 	"freetier2api-plugin/internal/hostbridge"
 	"freetier2api-plugin/tests/testhost"
 )
+
+func wbRenewalFixture(t *testing.T, raw string) (*fakeHost, string) {
+	t.Helper()
+	h := installFakeHost(t)
+	setupTestPlugin(t)
+	const name = "workbuddycn-fixture.json"
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.addAccount("fixture-index", name, raw)
+	h.SetAuthFilePath("fixture-index", path)
+	return h, path
+}
+
+func TestWBRefreshBothLeaders(t *testing.T) {
+	t.Run("delayedDisk", func(t *testing.T) {
+		raw := personalCredentialJSON("cn", "lag")
+		h, path := wbRenewalFixture(t, raw)
+		var calls atomic.Int32
+		h.setUpstream(func(_, url, _ string) fakeUpstreamResponse {
+			n := calls.Add(1)
+			if n > 2 || !strings.HasSuffix(url, "/auth/token/refresh") {
+				panic("非预期请求")
+			}
+			return fakeUpstreamResponse{Status: 200, Body: []string{
+				`{"accessToken":"b","refreshToken":"rb","expiresIn":60}`,
+				`{"accessToken":"c","refreshToken":"rc","expiresIn":60}`,
+			}[n-1]}
+		})
+		var result pluginapi.AuthRefreshResponse
+		body := callMethod(t, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{AuthID: "fixture-index", StorageJSON: []byte(raw)})
+		if json.Unmarshal(body, &result) != nil || result.Auth.Metadata["refresh_token"] != "rb" {
+			t.Fatal("宿主首发未换取第二代")
+		}
+		// 宿主内存已有第二代，文件仍是第一代；只可写入同一次授权的第三代。
+		h.SetAccountCredential("fixture-index", string(result.Auth.StorageJSON))
+		response := managementCallWithBody(t, "POST", "/keepalive", map[string]any{"account_ids": []string{"fixture-index"}})
+		var reply struct{ Results []struct{ Status string } }
+		disk, err := os.ReadFile(path)
+		if err != nil || json.Unmarshal(response.Body, &reply) != nil || len(reply.Results) != 1 || reply.Results[0].Status != "saved" || calls.Load() != 2 || !strings.Contains(string(disk), `"rc"`) {
+			t.Fatal("同链延迟落盘时未提交最新值")
+		}
+	})
+	for _, first := range []string{"host", "manual", "duringSave"} {
+		t.Run(first, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				raw := personalCredentialJSON("cn", "leader")
+				wantRefresh := "rb"
+				if first == "duringSave" {
+					// 只换 access，若等保存结束才另起一轮，就会重复交换。
+					wantRefresh = "rt-leader"
+				}
+				h, path := wbRenewalFixture(t, raw)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				var calls, saves atomic.Int32
+				release, allowSave := make(chan struct{}), make(chan struct{})
+				h.setUpstream(func(_, url, _ string) fakeUpstreamResponse {
+					if calls.Add(1) > 2 || !strings.HasSuffix(url, "/auth/token/refresh") {
+						panic("非预期请求")
+					}
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return fakeUpstreamResponse{Status: 500}
+					}
+					return fakeUpstreamResponse{Status: 200, Body: `{"accessToken":"b","refreshToken":"` + wantRefresh + `","expiresIn":60}`}
+				})
+				hostbridge.Configure(func(cb, method string, payload any) (json.RawMessage, error) {
+					if method == pluginabi.MethodHostAuthSave {
+						if saves.Add(1) > 1 {
+							panic("保活重复提交")
+						}
+						// 热更新在同一调用栈回调解析，不能重入提交闸。
+						p := payload.(pluginapi.HostAuthSaveRequest)
+						if _, err := testApp.HandleMethod(pluginabi.MethodAuthParse, mustMarshal(pluginapi.AuthParseRequest{RawJSON: p.JSON, FileName: p.Name})); err != nil {
+							return nil, err
+						}
+						select {
+						case <-allowSave:
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					}
+					return h.call(cb, method, payload)
+				})
+				result := make(chan []byte, 1)
+				batch := make(chan []byte, 1)
+				host := func() {
+					defer close(result)
+					result <- callMethod(t, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{AuthID: "fixture-index", StorageJSON: []byte(raw)})
+				}
+				manual := func() {
+					defer close(batch)
+					batch <- managementCallWithBody(t, "POST", "/keepalive", map[string]any{"account_ids": []string{"fixture-index"}}).Body
+				}
+				if first == "host" {
+					go host()
+					synctest.Wait()
+					go manual()
+				} else {
+					go manual()
+					synctest.Wait()
+					if first == "duringSave" {
+						close(release)
+						synctest.Wait()
+						if saves.Load() != 1 {
+							t.Error("未到达热更新屏障")
+						}
+					}
+					go host()
+				}
+				synctest.Wait()
+				if calls.Load() != 1 || len(batch) != 0 || len(result) != 0 {
+					t.Error("同代重复交换或提前返回")
+				}
+				if first != "duringSave" {
+					close(release)
+				}
+				synctest.Wait()
+				if first != "host" && (len(batch) != 0 || len(result) != 0 || saves.Load() != 1) {
+					t.Error("保存未完成即通知等待者")
+				}
+				close(allowSave)
+				synctest.Wait()
+				if len(result) != 1 || len(batch) != 1 {
+					t.Fatal("两处调用未全部完成")
+				}
+				var res pluginapi.AuthRefreshResponse
+				if json.Unmarshal(<-result, &res) != nil || res.Auth.ID != "fixture-index" || res.Auth.Metadata["refresh_token"] != wantRefresh || !strings.Contains(string(res.Auth.StorageJSON), `"b"`) {
+					t.Error("宿主未收到新凭证")
+				}
+				var reply struct {
+					OK      bool
+					Message string
+					Results []struct {
+						Status  string
+						Message string
+					}
+				}
+				data := <-batch
+				if json.Unmarshal(data, &reply) != nil || !reply.OK || len(reply.Results) != 1 {
+					t.Fatalf("保活失败 %s", data)
+				}
+				disk, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if first == "host" {
+					if saves.Load() != 0 || string(disk) != raw || reply.Results[0].Status != "handed_off" || !strings.Contains(reply.Message, "已交宿主") {
+						t.Errorf("宿主先发误报已保存或重复写回：%s", data)
+					}
+				} else if saves.Load() != 1 || !strings.Contains(string(disk), `"`+wantRefresh+`"`) || !strings.Contains(string(disk), `"b"`) || reply.Results[0].Status != "saved" {
+					t.Errorf("保活先发未完整保存：%s", data)
+				}
+				if calls.Load() != 1 {
+					t.Errorf("上游交换=%d", calls.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestWBRefreshOnlyRoundTrip(t *testing.T) {
+	for _, shape := range []string{"flat", "nested"} {
+		for _, source := range []string{"host", "manual"} {
+			t.Run(shape+"/"+source, func(t *testing.T) {
+				fields := `"refreshToken":"ra"`
+				if shape == "nested" {
+					fields = `"auth":{"refreshToken":"ra","extra":9007199254740993}`
+				}
+				raw := `{` + fields + `,"uid":"u","count":9007199254740993}`
+				h, path := wbRenewalFixture(t, raw)
+				h.setUpstream(func(_, url, _ string) fakeUpstreamResponse {
+					if h.UpstreamCalls() > 1 || !strings.HasSuffix(url, "/auth/token/refresh") {
+						panic("非预期请求")
+					}
+					return fakeUpstreamResponse{Status: 200, Body: `{"accessToken":"new","refreshToken":"rotated","expiresIn":60}`}
+				})
+				var saved []byte
+				hostbridge.Configure(func(cb, method string, payload any) (json.RawMessage, error) {
+					if method == pluginabi.MethodHostAuthSave {
+						if saved != nil {
+							panic("重复提交")
+						}
+						saved = payload.(pluginapi.HostAuthSaveRequest).JSON
+					}
+					return h.call(cb, method, payload)
+				})
+				check := func(data []byte) {
+					t.Helper()
+					var fields map[string]json.RawMessage
+					if json.Unmarshal(data, &fields) != nil || string(fields["vendor"]) != `"workbuddycn"` || string(fields["count"]) != "9007199254740993" || (fields["auth"] != nil) != (shape == "nested") {
+						t.Error("字段、形态或精度错误")
+					}
+					if shape == "nested" {
+						var nested map[string]json.RawMessage
+						if json.Unmarshal(fields["auth"], &nested) != nil || string(nested["extra"]) != "9007199254740993" {
+							t.Error("嵌套数据失真")
+						}
+					}
+					v, _ := testApp.Registry().ByID("workbuddycn")
+					c, err := v.Parse(data, filepath.Base(path))
+					if err != nil || c.TokenValue() != "new" || c.RefreshTokenValue() != "rotated" || c.ExpiresAtValue() <= 0 {
+						t.Fatal("写回后不能使用新凭证")
+					}
+				}
+				if source == "host" {
+					var res pluginapi.AuthRefreshResponse
+					body := callMethod(t, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{AuthID: filepath.Base(path), StorageJSON: []byte(raw)})
+					if json.Unmarshal(body, &res) != nil || saved != nil || res.Auth.Metadata["refresh_token"] != "rotated" {
+						t.Fatal("宿主回包不一致或重复写回")
+					}
+					check(res.Auth.StorageJSON)
+				} else {
+					response := managementCallWithBody(t, "POST", "/keepalive", map[string]any{"account_ids": []string{"fixture-index"}})
+					if response.StatusCode != 200 {
+						t.Fatal("保活失败")
+					}
+					check(saved)
+					disk, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					check(disk)
+				}
+				if h.UpstreamCalls() != 1 {
+					t.Fatal("换取次数错误")
+				}
+			})
+		}
+	}
+}
 
 // 登录会话绑定的回归测试。
 //
@@ -377,5 +617,95 @@ func TestVendorAccountLimitEnforced(t *testing.T) {
 		"metadata": map[string]any{core.VendorKey: "codearts"},
 	})); errStart != nil {
 		t.Fatalf("账号不限制时发起登录不应失败，got %v", errStart)
+	}
+}
+
+// 通过运行时能力读取，缺失能力时也能对真实请求取得改前断言。
+func wbDiagnostic(t *testing.T) map[string]any {
+	t.Helper()
+	v, _ := testApp.Registry().ByID("workbuddycn")
+	r := v.(core.RenewalProvider).Renewals()
+	fn := reflect.ValueOf(r).MethodByName("Diagnostics")
+	if !fn.IsValid() {
+		t.Fatal("未提供账号诊断能力")
+	}
+	values := fn.Call([]reflect.Value{reflect.ValueOf("workbuddycn-fixture")})
+	if !values[1].Bool() {
+		t.Fatal("未归属到规范账号")
+	}
+	raw := mustMarshal(values[0].Interface())
+	var d map[string]any
+	if strings.Contains(string(raw), "SENSITIVE-WB") || strings.Contains(string(raw), "workbuddycn-fixture") || json.Unmarshal(raw, &d) != nil {
+		t.Fatal("诊断不是脱敏快照")
+	}
+	return d
+}
+
+func TestWBEvidenceRenewal(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		status               int
+		body, reason, health string
+	}{
+		{"revoked", 401, `{"code":12153,"requestId":"SENSITIVE-WB"}`, "revoked", "reauthorize"},
+		{"ordinary", 401, `{"msg":"unauthorized","requestId":"SENSITIVE-WB-12153"}`, "rejected", "renewal_error"},
+		{"invalid", 200, `{"data":{}}`, "invalid_response", "renewal_error"},
+		{"host", 200, `{"accessToken":"SENSITIVE-WB-new","refreshToken":"SENSITIVE-WB-r2"}`, "success", "healthy"},
+		{"partial", 200, `{"accessToken":"SENSITIVE-WB-new","refreshToken":"SENSITIVE-WB-r2"}`, "save_error", "save_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := personalCredentialJSON("cn", "SENSITIVE-WB")
+			h, path := wbRenewalFixture(t, raw)
+			var n atomic.Int32
+			h.setUpstream(func(_, url, _ string) fakeUpstreamResponse {
+				if n.Add(1) > 2 {
+					panic("额外请求")
+				}
+				if strings.HasSuffix(url, "/auth/token/refresh") {
+					return fakeUpstreamResponse{Status: tc.status, Body: tc.body}
+				}
+				return fakeUpstreamResponse{Status: 200, Body: wbMeterOK}
+			})
+			if tc.name == "partial" {
+				h.SetAuthFilePath("fixture-index", "")
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				managementCallWithBody(t, "POST", "/keepalive", map[string]any{"account_ids": []string{"fixture-index"}})
+			} else {
+				for i := 0; i < 2; i++ {
+					_, _ = testApp.HandleMethod(pluginabi.MethodAuthRefresh, mustMarshal(pluginapi.AuthRefreshRequest{AuthID: "fixture-index", StorageJSON: []byte(raw)}))
+					if tc.name != "host" {
+						break
+					}
+				}
+			}
+			if n.Load() != 1 {
+				t.Fatalf("交换次数 %d", n.Load())
+			}
+			if tc.name == "revoked" {
+				if wbFetchQuota(t, "host") != 200 || n.Load() != 2 {
+					t.Fatal("未执行余额对照")
+				}
+			}
+			d := wbDiagnostic(t)
+			last, _ := d["last_renewal"].(map[string]any)
+			if d["health"] != tc.health || last["reason"] != tc.reason || last["count"] != float64(1) || last["at"] == nil {
+				t.Fatalf("续期事件错误：%v", d)
+			}
+			saved, _ := last["save"].(map[string]any)
+			if tc.name == "host" && (last["source"] != "host" || last["rotated"] != true || saved["hot"] != "handed_off") {
+				t.Error("宿主交接或复用计数错误")
+			}
+			if tc.name == "partial" && (last["source"] != "manual" || saved["hot"] != "saved" || saved["disk"] == "saved") {
+				t.Error("两处保存事实未保留")
+			}
+			if tc.name == "revoked" {
+				success, _ := d["success"].(map[string]any)
+				if success["quota"] == nil || success["chat"] != nil {
+					t.Error("额度与对话成功混淆")
+				}
+			}
+		})
 	}
 }

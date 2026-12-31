@@ -1,10 +1,124 @@
 package workbuddy
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
+
+	"freetier2api-plugin/internal/core"
 )
+
+func TestWBChatTerminalMatrix(t *testing.T) {
+	const partial = `data: {"choices":[{"delta":{"content":"part"}}]}` + "\n\n"
+	const done = "data: [DONE]\n\n"
+	const stopped = `data: {"choices":[{"delta":{"content":"part"},"finish_reason":"stop"}]}` + "\n\n"
+	const tool = `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"lookup","arguments":"{\"value\":"}}]}}]}` + "\n\n" + `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"lookup","arguments":"12153}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n"
+	for _, tc := range []struct {
+		name, body, reason, want string
+		readErr                  error
+	}{
+		{"done", partial + done, "stop", "part", nil},
+		{"stop", stopped, "stop", "part", nil},
+		{"length", `data: {"choices":[{"delta":{"content":"short"},"finish_reason":"length"}]}`, "length", "short", nil},
+		{"reasoning", `data: {"choices":[{"delta":{"reasoning_content":"logic"},"finish_reason":"stop"}]}`, "stop", "logic", nil},
+		{"textMarkers", `data: {"choices":[{"delta":{"content":"error 12153"},"finish_reason":"stop"}]}`, "stop", "error 12153", nil},
+		{"both", `data: {"choices":[{"delta":{"content":"once"},"message":{"content":"once"},"finish_reason":"stop"}]}`, "stop", "once", nil},
+		{"tool", tool, "tool_calls", "lookup", nil},
+		{"messageTool", `data: {"choices":[{"message":{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"error\":12153}"}}]},"finish_reason":"tool_calls"}]}`, "tool_calls", "lookup", nil},
+		{"mixed", `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"ok","function":{"name":"lookup","arguments":""}},{"index":1,"id":"cut","function":{"name":"incomplete","arguments":"{"}}]},"finish_reason":"length"}]}`, "length", "lookup", nil},
+		{"function", `data: {"choices":[{"delta":{"function_call":{"name":"lookup","arguments":"{}"}},"finish_reason":"function_call"}]}`, "function_call", "lookup", nil},
+		{"incompleteTool", `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"lookup","arguments":"{"}}]},"finish_reason":"tool_calls"}]}`, "", "empty", nil},
+		{"abort", partial + `data: {"choices":[{"finish_reason":"abort"}]}` + "\n\n" + done, "", "abort", nil},
+		{"aborted", `data: {"choices":[{"finish_reason":"aborted"}]}` + "\n\n" + done, "", "abort", nil},
+		{"lateError", stopped + `data: {"error":{"code":11102,"message":"rejected"}}` + "\n\n" + done, "", "failure", nil},
+		{"event", "event: error\ndata: {\"message\":\"rejected\"}\n\n" + done, "", "failure", nil},
+		{"code", `data: {"code":"9200","msg":"rejected"}` + "\n\n" + done, "", "failure", nil},
+		{"json", `{"code":11102,"msg":"rejected"}`, "", "failure", nil},
+		{"role", `data: {"choices":[{"delta":{"role":"assistant"}}]}` + "\n\n" + done, "", "empty", nil},
+		{"usage", `data: {"usage":{"total_tokens":2}}` + "\n\n" + done, "", "empty", nil},
+		{"heartbeat", ": ping\n\n" + done, "", "empty", nil},
+		{"empty", "", "", "empty", nil},
+		{"eof", partial, "", "interrupted", nil},
+		{"read", partial, "", "interrupted", io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := func() io.Reader {
+				if tc.readErr != nil {
+					return io.MultiReader(strings.NewReader(tc.body), iotest.ErrReader(tc.readErr))
+				}
+				return strings.NewReader(tc.body)
+			}
+			var sent strings.Builder
+			calls := 0
+			stats, streamErr := Stream(reader(), StreamOptions{Emit: func(p []byte) error {
+				calls++
+				if calls > 4 {
+					panic("重复投递")
+				}
+				if !json.Valid(p) || strings.Contains(string(p), "rejected") || strings.Contains(string(p), `"abort`) {
+					t.Errorf("错误或控制帧被转发：%s", p)
+				}
+				sent.Write(p)
+				return nil
+			}})
+			data, aggErr := Aggregate(reader())
+			if tc.reason != "" {
+				if streamErr != nil || aggErr != nil {
+					t.Fatalf("不应失败：%v / %v", streamErr, aggErr)
+				}
+				if stats.Frames != calls || !strings.Contains(sent.String(), tc.want) || strings.Count(sent.String(), tc.want) != 1 {
+					t.Errorf("流式字段重复或丢失：%s", sent.String())
+				}
+				if !strings.Contains(string(data), `"finish_reason":"`+tc.reason+`"`) || strings.Count(string(data), tc.want) != 1 || strings.Contains(string(data), `"incomplete"`) {
+					t.Errorf("聚合内容不符：%s", data)
+				}
+				if tc.name == "tool" && !strings.Contains(string(data), `{\"value\":12153}`) {
+					t.Error("工具参数拼接错误")
+				}
+				return
+			}
+			if len(data) > 0 {
+				t.Error("失败时交付了部分成功载荷")
+			}
+			for _, err := range []error{streamErr, aggErr} {
+				if err == nil || IsEmptyStreamError(err) != (tc.want == "empty") {
+					t.Errorf("错误类型不符，预期 %s，得到 %v", tc.want, err)
+					continue
+				}
+				if tc.readErr != nil && !errors.Is(err, tc.readErr) {
+					t.Error("读错误链丢失")
+				}
+				if tc.want == "abort" && !strings.Contains(strings.ToLower(err.Error()), "abort") {
+					t.Error("未区分明确中止")
+				}
+				if tc.want == "failure" && !strings.Contains(err.Error(), "rejected") {
+					t.Error("缺失上游失败详情")
+				}
+			}
+		})
+	}
+}
+
+func TestWBChatCancellation(t *testing.T) {
+	const body = `data: {"choices":[{"delta":{"content":"part"}}]}` + "\n\n"
+	for _, err := range []error{context.Canceled, context.DeadlineExceeded} {
+		read := func() io.Reader { return io.MultiReader(strings.NewReader(body), iotest.ErrReader(err)) }
+		_, streamErr := Stream(read(), StreamOptions{})
+		data, aggErr := Aggregate(read())
+		if !errors.Is(streamErr, err) || !errors.Is(aggErr, err) || len(data) != 0 {
+			t.Errorf("未保留读错误：%v / %v", streamErr, aggErr)
+		}
+	}
+	attempts := 0
+	stats, err := Stream(strings.NewReader(body+body), StreamOptions{Emit: func([]byte) error { attempts++; return context.Canceled }})
+	if !errors.Is(err, context.Canceled) || attempts != 1 || stats.Frames != 0 {
+		t.Error("失败投递不能计作已发送，也不能继续读")
+	}
+}
 
 // TestAggregateMergesToolCallDeltas 验证流式工具调用分片的合并。
 func TestAggregateMergesToolCallDeltas(t *testing.T) {
@@ -96,7 +210,7 @@ func TestStreamNormalizesFrames(t *testing.T) {
 	}
 }
 
-// TestStreamPassesThroughErrorFrames 验证错误帧原样透传。
+// TestStreamPassesThroughErrorFrames 验证错误帧原文和提示只通过结构化失败交付。
 //
 // 上游的错误信息比我们重建的更有诊断价值，不该被白名单改写。
 func TestStreamPassesThroughErrorFrames(t *testing.T) {
@@ -108,23 +222,19 @@ func TestStreamPassesThroughErrorFrames(t *testing.T) {
 	}, "\n")
 
 	var frames [][]byte
-	if _, errStream := Stream(strings.NewReader(stream), StreamOptions{
-		Emit: func(payload []byte) error {
-			frames = append(frames, append([]byte(nil), payload...))
-			return nil
-		},
+	_, errStream := Stream(strings.NewReader(stream), StreamOptions{
+		Emit: func(payload []byte) error { frames = append(frames, append([]byte(nil), payload...)); return nil },
 		Hint: func(string) string { return "try again later" },
-	}); errStream != nil {
-		t.Fatalf("Stream: %v", errStream)
+	})
+	var failure *core.Failure
+	if len(frames) != 0 || !errors.As(errStream, &failure) || failure.HTTPStatus() < 400 {
+		t.Fatalf("必须只从失败通道上报，投递数=%d，错误=%v", len(frames), errStream)
 	}
-	if len(frames) != 1 {
-		t.Fatalf("expected 1 frame, got %d", len(frames))
-	}
-	frame := string(frames[0])
+	frame := failure.UpstreamMessage()
 	if !strings.Contains(frame, "upstream blew up") {
 		t.Fatalf("error message must be preserved verbatim: %s", frame)
 	}
-	if !strings.Contains(frame, "gateway_hint") {
+	if !strings.Contains(frame, "gateway_hint") || !strings.Contains(frame, "try again later") {
 		t.Fatalf("hint must be attached to the error frame: %s", frame)
 	}
 }

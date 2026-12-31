@@ -26,8 +26,9 @@ import (
 // adapter 是 core.Vendor 在 WorkBuddy 上的实现。
 type adapter struct {
 	*core.NativeAdapter[*Credential]
-	region Region
-	rt     *runtime
+	region   Region
+	rt       *runtime
+	renewals core.Renewals
 
 	creditMu       sync.Mutex
 	creditCooldown map[creditAccount]time.Time
@@ -41,6 +42,7 @@ func Instances(env core.Env) []core.Vendor {
 func newInstance(env core.Env, region Region) core.Vendor {
 	rt := newRuntime(env)
 	inst := &adapter{rt: rt, region: region}
+	inst.renewals.KnownModel = func(id string) bool { _, ok := loadSeed().Context[id]; return ok }
 	inst.NativeAdapter = core.NewNativeAdapter(core.NativeSpec[*Credential]{
 		Meta: core.Meta{VendorID: VendorIDFor(region), VendorName: VendorNameFor(region), VendorRegion: string(region)},
 		Env:  env,
@@ -69,18 +71,6 @@ func newInstance(env core.Env, region Region) core.Vendor {
 				Token: token, RefreshToken: native.RefreshTokenValue(),
 				ExpiresAt: native.ExpiresAt, AuthMode: authMode,
 			}, native, nil
-		},
-		RefreshNative: func(ctx context.Context, native *Credential) (core.NativeRefresh[*Credential], error) {
-			client := NewClient(rt, rt.options(ctx))
-			accessBefore, refreshBefore := native.Snapshot()
-			if errRefresh := client.RefreshToken(native); errRefresh != nil {
-				return core.NativeRefresh[*Credential]{}, errRefresh
-			}
-			refreshed := !native.UnchangedSince(accessBefore, refreshBefore)
-			return core.NativeRefresh[*Credential]{
-				Native: native, Token: native.AccessTokenValue(), RefreshToken: native.RefreshTokenValue(),
-				ExpiresAt: native.ExpiresAt, Changed: refreshed,
-			}, nil
 		},
 	})
 	return inst
@@ -115,6 +105,8 @@ func (v *adapter) defaultRegionForParse() Region {
 
 // ---- 续期 ----
 
+func (v *adapter) Renewals() *core.Renewals { return &v.renewals }
+
 // Refresh 实现 core.Refresher：用 refresh token 换新的 access token。
 //
 // 「刷新」与「写回」刻意分开：刷新是供应商协议（这里），写回是宿主与磁盘的
@@ -125,10 +117,20 @@ func (v *adapter) Refresh(ctx context.Context, cred *core.Credential) (*core.Cre
 	if errNative != nil {
 		return nil, false, errNative
 	}
-	if errRefresh := v.client(ctx).RefreshToken(native); errRefresh != nil {
+	if native == nil || native.Realm() != v.region {
+		return nil, false, fmt.Errorf("invalid credential for %s", v.ID())
+	}
+	next := native.refreshCopy()
+	access, refresh, expires, domain := next.AccessToken, next.RefreshToken, next.ExpiresAt, next.Domain
+	if errRefresh := v.client(ctx).RefreshToken(next); errRefresh != nil {
 		return nil, false, errRefresh
 	}
-	return cred, true, nil
+	changed := next.AccessToken != access || next.RefreshToken != refresh || next.ExpiresAt != expires || next.Domain != domain
+	return &core.Credential{
+		VendorID: cred.VendorIDValue(), Region: cred.RegionValue(), FileID: cred.FileIDValue(),
+		Label: cred.LabelValue(), UID: next.UID, AuthMode: "oauth", Native: next,
+		Token: next.AccessToken, RefreshToken: next.RefreshToken, ExpiresAt: next.ExpiresAt,
+	}, changed, nil
 }
 
 // ---- 模型 ----
@@ -198,6 +200,39 @@ func (v *adapter) ModelsForAuth(ctx context.Context, cred *core.Credential) ([]p
 
 // ---- 执行 ----
 
+// 同一调用只结算一次；先读取上游证据，再沿用原有的隔离、冷却处理。
+func (v *adapter) chatReport(cred *core.Credential, model string, account creditAccount) func(error, string, bool) {
+	events := v.renewals.Events(cred)
+	return func(err error, finish string, cooling bool) {
+		if events == nil {
+			return
+		}
+		event := diagnoseWB(err)
+		event.Stage = "chat"
+		event.Model = v.renewals.SafeModel(model)
+		if err == nil && finish == "length" {
+			event.Reason = "length"
+		}
+		var failure *core.Failure
+		if errors.As(err, &failure) {
+			if failure.Code == "empty" {
+				event.Reason = "empty"
+			}
+			if failure.Kind == core.FailureKindHardCredit {
+				v.creditMu.Lock()
+				event.PluginUntil = v.creditCooldown[account]
+				v.creditMu.Unlock()
+			}
+		}
+		if cooling {
+			event.Reason = "cooldown"
+			event.RecoverAt = time.Time{}
+			event.Code = ""
+		}
+		events.Record(event)
+	}
+}
+
 // Execute 执行一次非流式对话。
 func (v *adapter) Execute(ctx context.Context, cred *core.Credential, req *core.ExecuteRequest) (*pluginapi.ExecutorResponse, error) {
 	native, errNative := v.Native(cred)
@@ -205,7 +240,9 @@ func (v *adapter) Execute(ctx context.Context, cred *core.Credential, req *core.
 		return nil, errNative
 	}
 	account := creditAccount{fileID: cred.FileIDValue(), uid: native.UIDValue()}
+	report := v.chatReport(cred, req.Model, account)
 	if errCooldown := v.checkCreditCooldown(account); errCooldown != nil {
+		report(errCooldown, "", true)
 		return nil, errCooldown
 	}
 	v.rt.noteTrialUse(string(v.region), req.Model)
@@ -217,9 +254,15 @@ func (v *adapter) Execute(ctx context.Context, cred *core.Credential, req *core.
 		ClientIP:   req.ClientIP,
 		Meta:       ChatMetaFromBody(req.Payload),
 	})
-	if errChat != nil {
-		return nil, v.handleChatError(account, native, req.Model, errChat)
+	if chatCanceled(ctx, errChat) {
+		return nil, &core.Failure{Kind: core.FailureKind("client_canceled"), Status: http.StatusRequestTimeout, Msg: "client canceled", RetryableOverride: core.Bool(false)}
 	}
+	if errChat != nil {
+		mapped := v.handleChatError(account, native, req.Model, errChat)
+		report(errChat, "", false)
+		return nil, mapped
+	}
+	report(nil, result.Stats.FinishReason, false)
 	return &pluginapi.ExecutorResponse{
 		Payload: result.Response,
 		Headers: map[string][]string{"Content-Type": {core.ContentTypeJSON}},
@@ -233,7 +276,9 @@ func (v *adapter) ExecuteStream(ctx context.Context, cred *core.Credential, req 
 		return errNative
 	}
 	account := creditAccount{fileID: cred.FileIDValue(), uid: native.UIDValue()}
+	report := v.chatReport(cred, req.Model, account)
 	if errCooldown := v.checkCreditCooldown(account); errCooldown != nil {
+		report(errCooldown, "", true)
 		return errCooldown
 	}
 	v.rt.noteTrialUse(string(v.region), req.Model)
@@ -246,17 +291,36 @@ func (v *adapter) ExecuteStream(ctx context.Context, cred *core.Credential, req 
 		Meta:       ChatMetaFromBody(req.Payload),
 	})
 	if errStream != nil {
-		return v.handleChatError(account, native, req.Model, errStream)
+		if chatCanceled(ctx, errStream) {
+			return nil
+		}
+		mapped := v.handleChatError(account, native, req.Model, errStream)
+		report(errStream, "", false)
+		return mapped
 	}
 	defer func() { _ = reader.Close() }()
 
-	_, errForward := Stream(reader, StreamOptions{Emit: sink.Emit})
-	// 空流不算失败：上游有时返回一条没有任何 delta 的流，
-	// 把它当错误会让客户端收到无意义的错误帧。
-	if errForward != nil && !IsEmptyStreamError(errForward) && ctx.Err() == nil {
-		return v.handleChatError(account, native, req.Model, errForward)
+	stats, errForward := Stream(reader, StreamOptions{Emit: sink.Emit})
+	if chatCanceled(ctx, errForward) {
+		return nil
 	}
-	return nil
+	if errForward == nil {
+		report(nil, stats.FinishReason, false)
+		return nil
+	}
+	err := v.handleChatError(account, native, req.Model, errForward)
+	report(errForward, "", false)
+	if stats.Frames == 0 {
+		return err
+	}
+	// 已成功交付过帧，不能由宿主再次从头重放；保留原冷却信息。
+	result := core.Failure{Kind: core.FailureKindServer, Status: http.StatusBadGateway, Msg: err.Error()}
+	var failure *core.Failure
+	if errors.As(err, &failure) {
+		result = *failure
+	}
+	result.RetryableOverride = core.Bool(false)
+	return &result
 }
 
 // Without an upstream reset or retry hint, recheck later rather than treating
@@ -332,7 +396,7 @@ func (v *adapter) handleChatError(account creditAccount, native *Credential, mod
 // 与模型是否存在无关，不能拿来避让模型。
 func (v *adapter) noteModelBlocked(cred *Credential, model string, err error) {
 	var failure *core.Failure
-	if !errors.As(err, &failure) || failure.Kind != core.FailureKindModelBlocked {
+	if !errors.As(err, &failure) || failure.Kind != core.FailureKindModelBlocked || (failure.Status != http.StatusBadRequest && failure.Status != http.StatusNotFound) {
 		return
 	}
 	region := RegionGlobal
@@ -348,17 +412,33 @@ func (v *adapter) noteModelBlocked(cred *Credential, model string, err error) {
 
 // Quota 查询账号额度。
 func (v *adapter) Quota(ctx context.Context, cred *core.Credential) (*pluginapi.QuotaFetchResponse, error) {
-	native, errNative := v.Native(cred)
-	if errNative != nil {
-		return nil, errNative
+	snapshot, err := v.QuotaSnapshot(ctx, cred)
+	if err != nil {
+		return nil, err
 	}
-	client := v.client(ctx)
-	balance, errBalance := client.FetchBalance(native)
-	if errBalance != nil {
-		return nil, errBalance
+	response, _, _ := snapshot.At(time.Now())
+	return response, nil
+}
+
+func (v *adapter) QuotaSnapshot(ctx context.Context, cred *core.Credential) (core.QuotaSnapshot, error) {
+	native, err := v.Native(cred)
+	if err != nil {
+		return nil, err
 	}
-	response := BuildQuotaResponse(native, balance)
-	return &response, nil
+	events := v.renewals.Events(cred)
+	balance, err := v.client(ctx).FetchBalance(native)
+	if events != nil && !chatCanceled(ctx, err) {
+		event := diagnoseWB(err)
+		event.Stage = "quota"
+		if event.Reason == "interrupted" {
+			event.Reason = "network"
+		}
+		events.Record(event)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return balanceSnapshot{region: native.Realm(), balance: *balance}, nil
 }
 
 // Checkin 执行一次签到。

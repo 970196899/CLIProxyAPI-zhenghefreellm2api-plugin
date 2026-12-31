@@ -15,6 +15,106 @@ import (
 	"freetier2api-plugin/internal/hostbridge"
 )
 
+type wbPolicySink struct{ emitted int }
+
+func (s *wbPolicySink) Emit([]byte) error {
+	s.emitted++
+	if s.emitted > 2 {
+		panic("重复投递")
+	}
+	return nil
+}
+func (*wbPolicySink) Close(string) error { panic("供应商不得自行关闭宿主流") }
+
+func wbPolicyCall(t *testing.T, v *adapter, stream bool, status int, body string, readErr error) (error, creditAccount) {
+	t.Helper()
+	opened, reads, closed := 0, 0, 0
+	hostbridge.Configure(func(_ string, method string, _ any) (json.RawMessage, error) {
+		switch method {
+		case pluginabi.MethodHostHTTPDoStream:
+			opened++
+			if opened > 1 {
+				panic("重复建立上游流")
+			}
+			return json.Marshal(map[string]any{"status_code": status, "stream_id": "policy"})
+		case pluginabi.MethodHostHTTPStreamRead:
+			reads++
+			if reads > 2 {
+				panic("多余读取")
+			}
+			if readErr != nil {
+				return nil, readErr
+			}
+			if reads == 1 {
+				return json.Marshal(map[string]any{"payload": []byte(body)})
+			}
+			return json.RawMessage(`{"done":true}`), nil
+		case pluginabi.MethodHostHTTPStreamClose:
+			closed++
+			return json.RawMessage(`{}`), nil
+		}
+		panic("非预期回调")
+	})
+	t.Cleanup(func() { hostbridge.Configure(nil) })
+	cred := &core.Credential{FileID: "test", Native: testTaskCredential("uid")}
+	req := &core.ExecuteRequest{Model: "glm-5.2", Payload: []byte(`{"messages":[]}`)}
+	sink := &wbPolicySink{}
+	var err error
+	if stream {
+		err = v.ExecuteStream(t.Context(), cred, req, sink)
+	} else {
+		_, err = v.Execute(t.Context(), cred, req)
+	}
+	if opened != 1 || closed != 1 || sink.emitted != 0 {
+		t.Errorf("上游建立/关闭/错误数据帧=%d/%d/%d", opened, closed, sink.emitted)
+	}
+	return err, creditAccount{fileID: "test", uid: "uid"}
+}
+
+func TestWBChatCreditPolicy(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, tc := range []struct {
+			name    string
+			status  int
+			body    string
+			readErr error
+			cool    bool
+		}{
+			{"payment", 402, `{}`, nil, true}, {"credit", 429, `{"code":14018}`, nil, true},
+			{"errorCredit", 200, `data: {"error":{"code":14018}}`, nil, true},
+			{"codeCredit", 200, `data: {"code":14018}`, nil, false},
+			{"rate", 429, `{"code":6004}`, nil, false}, {"model", 200, `data: {"error":{"code":11102}}`, nil, false},
+			{"cancel", 200, "", context.Canceled, false}, {"read", 200, "", errors.New("断读"), false},
+		} {
+			t.Run(fmt.Sprintf("%t/%s", stream, tc.name), func(t *testing.T) {
+				v := newInstance(core.Env{Host: staticStateDirHost{stateDir: t.TempDir()}}, RegionCN).(*adapter)
+				other := creditAccount{fileID: "control", uid: "other"}
+				until := time.Now().Add(time.Hour)
+				v.creditCooldown = map[creditAccount]time.Time{other: until}
+				start := time.Now()
+				err, key := wbPolicyCall(t, v, stream, tc.status, tc.body, tc.readErr)
+				if (err == nil) != (tc.name == "cancel" && stream) {
+					t.Errorf("失败与取消混淆 %v", err)
+				}
+				deadline, ok := v.creditCooldown[key]
+				if ok != tc.cool || !v.creditCooldown[other].Equal(until) {
+					t.Fatal("改变了冷却适用范围")
+				}
+				if !tc.cool {
+					return
+				}
+				if deadline.Before(start.Add(unknownCreditResetRetry)) || deadline.After(time.Now().Add(unknownCreditResetRetry)) {
+					t.Error("原有冷却时长变化")
+				}
+				_, err = v.Execute(t.Context(), &core.Credential{FileID: "test", Native: testTaskCredential("uid")}, &core.ExecuteRequest{Model: "sibling"})
+				if err == nil || !v.creditCooldown[key].Equal(deadline) {
+					t.Error("兄弟模型未复用原截止")
+				}
+			})
+		}
+	}
+}
+
 func TestCreditCooldownRetryHint(t *testing.T) {
 	now := time.Now()
 	reset := now.Add(3 * time.Hour).In(softRateResetLoc).Format(softRateTimeLayout)
