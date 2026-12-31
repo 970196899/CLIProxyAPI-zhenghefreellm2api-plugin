@@ -357,7 +357,7 @@ func (s *Service) runScheduledFamily(ctx context.Context, kind string) {
 	done, idle, failed := 0, 0, 0
 	s.forEachAccount(ctx, "", nil, func(ctx context.Context, account *accountContext) error {
 		if kind == core.TaskKindKeepalive {
-			result := s.keepaliveOne(ctx, "", account)
+			result := s.keepaliveFrom(ctx, "", account, core.RenewalScheduled)
 			if !result.OK {
 				logger.Error("%s %s: %s", kind, account.label(), result.Message)
 				failed++

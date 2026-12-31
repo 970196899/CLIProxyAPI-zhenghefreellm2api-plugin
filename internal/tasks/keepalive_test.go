@@ -9,6 +9,7 @@ package tasks
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -16,8 +17,101 @@ import (
 	"time"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
+	"freetier2api-plugin/internal/auth"
 	"freetier2api-plugin/internal/core"
 )
+
+type wbKeepaliveVendor struct {
+	rotatingVendor
+	r         core.Renewals
+	unchanged bool
+}
+
+func (v *wbKeepaliveVendor) Renewals() *core.Renewals { return &v.r }
+func (v *wbKeepaliveVendor) Refresh(ctx context.Context, c *core.Credential) (*core.Credential, bool, error) {
+	if v.calls.Add(1) > 1 {
+		return nil, false, fmt.Errorf("重复续期")
+	}
+	if v.unchanged {
+		return c, false, nil
+	}
+	return &core.Credential{VendorID: v.ID(), Region: v.Region(), FileID: c.FileIDValue(), Token: "new", RefreshToken: "rotated"}, true, nil
+}
+
+type wbSaveDeps struct {
+	*fakeDeps
+	outcome core.SaveOutcome
+	saves   int
+}
+
+func (d *wbSaveDeps) SaveRenewal(_ context.Context, _ string, _ auth.Account, _ *core.Credential) core.SaveOutcome {
+	d.saves++
+	if d.saves > 1 {
+		panic("重复写回")
+	}
+	return d.outcome
+}
+
+func TestWBKeepaliveSources(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source core.RenewalSource
+		status string
+		ok     bool
+		writes int
+	}{
+		{"manual", core.RenewalManual, "saved", true, 1}, {"scheduled", core.RenewalScheduled, "saved", true, 1},
+		{"unchanged", core.RenewalManual, "unchanged", true, 0}, {"partial", core.RenewalScheduled, "save_error", false, 1},
+		{"host", core.RenewalHost, "handed_off", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := &wbKeepaliveVendor{rotatingVendor: rotatingVendor{id: "stub"}, unchanged: tc.name == "unchanged"}
+			d := &wbSaveDeps{fakeDeps: newFakeDeps(time.Now()), outcome: core.SaveOutcome{Hot: core.SaveOK, Disk: core.SaveOK}}
+			if tc.name == "partial" {
+				d.outcome.Disk = core.SaveFailed
+			}
+			s := &Service{deps: d}
+			c := &core.Credential{VendorID: v.ID(), Region: v.Region(), FileID: "file", Token: "old", RefreshToken: "original"}
+			v.r.Bind(c)
+			account := &accountContext{entry: core.HostAuth{Name: "file.json"}, vendor: v, credential: c}
+			if tc.name == "host" {
+				_, err := v.r.Do(t.Context(), v, c, core.RenewalHost, func(core.RenewalResult) (core.SaveOutcome, error) {
+					return core.SaveOutcome{Hot: core.SaveHandedOff, Disk: core.SaveNA}, nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var got KeepaliveResult
+			if tc.source == core.RenewalScheduled {
+				worker, ok := any(s).(interface {
+					keepaliveFrom(context.Context, string, *accountContext, core.RenewalSource) KeepaliveResult
+				})
+				if !ok {
+					t.Fatal("缺少排程来源")
+				}
+				got = worker.keepaliveFrom(t.Context(), "same", account, core.RenewalScheduled)
+			} else {
+				got = s.keepaliveOne(t.Context(), "same", account)
+			}
+			var result struct {
+				Status string           `json:"status"`
+				Save   core.SaveOutcome `json:"save"`
+			}
+			data, _ := json.Marshal(got)
+			if json.Unmarshal(data, &result) != nil || result.Status != tc.status || got.OK != tc.ok || v.calls.Load() != 1 || d.saves != tc.writes || d.refreshSaves != 0 {
+				t.Fatalf("汇总结果=%s，写回=%d", data, d.saves)
+			}
+			if tc.writes != 0 && result.Save != d.outcome {
+				t.Fatal("缺少分项回执")
+			}
+			current, ok := v.r.Current(c)
+			if !ok || current.Source != tc.source {
+				t.Error("首发来源错误")
+			}
+		})
+	}
+}
 
 // rotatingVendor 模拟刷新时轮换 token 的上游，并统计刷新次数。
 type rotatingVendor struct {

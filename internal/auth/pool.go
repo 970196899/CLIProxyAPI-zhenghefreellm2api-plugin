@@ -9,6 +9,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -54,6 +55,78 @@ func (p *Pool) InvalidateCredentialCache() {
 	p.authJSON.reset()
 }
 
+// 账号池已经从列表取得了规范文件名，调用解析器时不可再次枚举宿主账号。
+type poolLookup struct{}
+
+func IsPoolLookup(ctx context.Context) bool { return ctx.Value(poolLookup{}) != nil }
+
+var ErrAccountNotListed = errors.New("宿主未提供对应账号记录")
+
+// FindAccount 只认宿主给出的精确标识。截断的 ID 即使前缀相同也不能猜测归属。
+func (p *Pool) FindAccount(ctx context.Context, callbackID, authID string) (core.HostAuth, error) {
+	id := strings.TrimSpace(authID)
+	if id == "" {
+		return core.HostAuth{}, ErrAccountNotListed
+	}
+	entries, err := hostbridge.ListAuths(ctx, callbackID, p.Registry)
+	if err != nil {
+		return core.HostAuth{}, err
+	}
+	var match core.HostAuth
+	for _, entry := range entries {
+		if entry.Name != id && entry.ID != id && entry.AuthIndex != id && hostbridge.AccountIdentity(entry) != id {
+			continue
+		}
+		if hostbridge.AccountIdentity(match) != "" {
+			return core.HostAuth{}, core.ErrRenewalStale
+		}
+		match = entry
+	}
+	if hostbridge.AccountIdentity(match) == "" {
+		return core.HostAuth{}, ErrAccountNotListed
+	}
+	return match, nil
+}
+
+// MatchAccount 返回与宿主原文一致的账号；调用方另外保留发起请求时的凭证代次。
+func (p *Pool) MatchAccount(ctx context.Context, callbackID, authID, vendorID string, cred *core.Credential) (Account, error) {
+	entry, err := p.FindAccount(ctx, callbackID, authID)
+	if err != nil {
+		return Account{}, err
+	}
+	return p.ReadAccount(ctx, callbackID, entry, vendorID, cred)
+}
+
+func (p *Pool) ReadAccount(ctx context.Context, callbackID string, entry core.HostAuth, vendorID string, cred *core.Credential) (Account, error) {
+	id := hostbridge.AccountIdentity(entry)
+	raw, path, ok := p.loadAuthJSON(ctx, callbackID, entry)
+	if !ok {
+		return Account{}, core.ErrRenewalStale
+	}
+	c, ok := p.Registry.ParseCredential(raw, id, nil)
+	if !ok || c.VendorIDValue() != vendorID {
+		return Account{}, core.ErrRenewalStale
+	}
+	v, ok := p.Registry.ByID(vendorID)
+	if !ok || c.RegionValue() != v.Region() {
+		return Account{}, core.ErrRenewalStale
+	}
+	if cred != nil {
+		uid, actual := cred.UIDValue(), c.UIDValue()
+		if cred.VendorIDValue() != vendorID || cred.RegionValue() != v.Region() || uid != "" && actual != "" && uid != actual {
+			return Account{}, core.ErrRenewalStale
+		}
+	}
+	return Account{Entry: entry, Credential: c, Vendor: v, RawJSON: raw, FilePath: core.FirstNonEmpty(path, entry.Path)}, nil
+}
+
+// SameSnapshot 只比较凭证本身，不能单凭相同的账号名、UID 或新旧 access 认领授权。
+func SameSnapshot(a, b *core.Credential) bool {
+	return a != nil && b != nil && a.FileIDValue() == b.FileIDValue() && a.VendorIDValue() == b.VendorIDValue() &&
+		a.RegionValue() == b.RegionValue() && a.UIDValue() == b.UIDValue() && a.TokenValue() == b.TokenValue() &&
+		a.RefreshTokenValue() == b.RefreshTokenValue() && a.ExpiresAtValue() == b.ExpiresAtValue()
+}
+
 // loadAuthJSON 取账号凭证原文，命中缓存时跳过宿主 RPC。
 func (p *Pool) loadAuthJSON(ctx context.Context, callbackID string, entry core.HostAuth) ([]byte, string, bool) {
 	key := strings.TrimSpace(entry.AuthIndex)
@@ -69,7 +142,9 @@ func (p *Pool) loadAuthJSON(ctx context.Context, callbackID string, entry core.H
 			modTime = info.ModTime()
 		}
 	}
-	if cached, okCached := p.authJSON.get(key, path, modTime); okCached {
+	id := hostbridge.AccountIdentity(entry)
+	version := p.ReadVersion()
+	if cached, okCached := p.authJSON.get(key, path, modTime); okCached && cached.fileID == id {
 		return cached.raw, cached.filePath, true
 	}
 	raw, filePath, okRaw := hostbridge.AuthJSONAndPath(ctx, callbackID, entry.AuthIndex)
@@ -78,10 +153,64 @@ func (p *Pool) loadAuthJSON(ctx context.Context, callbackID string, entry core.H
 			raw, filePath, okRaw = data, path, true
 		}
 	}
-	if okRaw && len(raw) > 0 {
-		p.authJSON.put(key, path, modTime, raw, filePath)
+	if !okRaw || len(raw) == 0 {
+		return raw, filePath, okRaw
 	}
-	return raw, filePath, okRaw
+	cache := func() {
+		c := p.authJSON
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if version >= c.resetAt && version >= c.invalidated[id] {
+			c.putLocked(key, path, modTime, raw, filePath, id)
+		}
+	}
+	if c, ok := p.Registry.ParseCredential(raw, id, nil); ok {
+		v, _ := p.Registry.ByID(c.VendorIDValue())
+		if provider, ok := core.As[core.RenewalProvider](v); ok {
+			if err := p.confirmRead(ctx, provider.Renewals(), c, core.FirstNonEmpty(filePath, path), version, cache); err != nil {
+				return nil, "", false
+			}
+			return raw, filePath, true
+		}
+	}
+	cache()
+	return raw, filePath, true
+}
+
+// 只有宿主或磁盘确认过的原件才可建立绑定。已轮换的同链旧件仍供续期入队，
+// 但不回填缓存；旧读跨越提交或删除时，禁止事后补签新票据。
+func (p *Pool) confirmRead(ctx context.Context, r *core.Renewals, c *core.Credential, path string, version uint64, cache func()) error {
+	id := c.FileIDValue()
+	observed, known := r.Current(c)
+	return r.WithWrite(ctx, id, func() error {
+		current, ok := r.Current(c)
+		if !p.ReadValid(id, version) || known && (!ok || current.Ticket != observed.Ticket) {
+			if ok {
+				return nil
+			}
+			return core.ErrRenewalStale
+		}
+		if !ok {
+			if path != "" {
+				if data, err := os.ReadFile(path); err == nil {
+					onDisk, parsed := p.Registry.ParseCredential(data, id, nil)
+					if !parsed || !SameSnapshot(c, onDisk) {
+						return core.ErrRenewalStale
+					}
+				} else if !os.IsNotExist(err) {
+					return err
+				}
+			}
+			if r.Bind(c) == 0 {
+				return core.ErrRenewalStale
+			}
+			current, ok = r.Current(c)
+		}
+		if ok && SameSnapshot(current.Credential, c) {
+			cache()
+		}
+		return nil
+	})
 }
 
 // Account 是一个已解析的可用账号。
@@ -143,6 +272,7 @@ func (p *Pool) Load(ctx context.Context, callbackID string, opts Options) ([]Acc
 		candidates = append(candidates, entry)
 	}
 
+	ctx = context.WithValue(ctx, poolLookup{}, true)
 	results := make([]accountLoadResult, len(candidates))
 	workers := min(poolLoadConcurrency, len(candidates))
 	jobs := make(chan int, workers)

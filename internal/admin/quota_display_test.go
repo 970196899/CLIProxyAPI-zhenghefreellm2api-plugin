@@ -2,11 +2,50 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
 	"freetier2api-plugin/internal/core"
 )
+
+func TestWBQuotaViewAt(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw     string
+		remain, total float64
+		numbers       bool
+	}{
+		{"enterprise", `{"ok":true,"credit_available":true,"remain":1995,"total":2000,"metrics":[{"key":"credit_remain","value":1995.89},{"key":"credit_total","value":2000}]}`, 1995.89, 2000, true},
+		{"unknown", `{"credit_available":false}`, 0, 0, false},
+		{"exhausted", `{"ok":true,"credit_available":true,"metrics":[{"key":"credit_remain","value":0},{"key":"credit_total","value":500}]}`, 0, 500, true},
+		{"legacy", `{"ok":true,"remain":42,"total":55,"metrics":[{"key":"credit_remain","value":99}]}`, 42, 55, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var q quotaResult
+			if err := json.Unmarshal([]byte(tc.raw), &q); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got map[string]any
+			if err = json.Unmarshal(raw, &got); err != nil {
+				t.Fatal(err)
+			}
+			if tc.numbers {
+				if got["remain"] != tc.remain || got["total"] != tc.total {
+					t.Errorf("数值失真 %s", raw)
+				}
+			} else if got["credit_available"] != false || got["remain"] != nil || got["total"] != nil {
+				t.Errorf("无依据不能显示零值 %s", raw)
+			}
+			if tc.name == "legacy" && got["credit_available"] != nil {
+				t.Error("影响未参与的供应商")
+			}
+		})
+	}
+}
 
 // quotaVendor / plainVendor 用于验证「能力标志」与「查询结果」是两件事。
 type quotaCapableVendor struct{ fakeVendor }

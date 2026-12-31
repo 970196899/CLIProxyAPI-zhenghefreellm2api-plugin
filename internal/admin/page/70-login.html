@@ -601,7 +601,17 @@
     banner("ok", t("正在发起 ") + (ids.length ? ids.length + t(" 个账号") : t("全账号")) + t(" 的 Token 续期刷新，请稍候…"), 0);
     api("POST", "/keepalive", { account_ids: ids }).then(function (res) {
       if (!res) return;
-      if (res.failed > 0 && res.succeeded === 0) {
+      var rows = res.results || [];
+      if (rows.some(function (r) { return !!r.status; })) {
+        var labels = { saved: "已保存", handed_off: "已交宿主", unchanged: "未变更", save_error: "保存异常", failure: "续期失败", other: "其他账号成功" };
+        var counts = {};
+        rows.forEach(function (r) {
+          var key = Object.prototype.hasOwnProperty.call(labels, r.status) ? r.status : (r.ok ? "other" : "failure");
+          counts[key] = (counts[key] || 0) + 1;
+        });
+        var summary = Object.keys(labels).filter(function (key) { return counts[key]; }).map(function (key) { return t(labels[key]) + ": " + counts[key]; });
+        banner(res.failed > 0 ? (res.succeeded ? "warn" : "err") : "ok", summary.join(" · "));
+      } else if (res.failed > 0 && res.succeeded === 0) {
         banner("err", t("Token 续期失败：") + (res.message || t("上游拒绝")));
       } else if (res.failed > 0) {
         banner("warn", res.message || (t("Token 续期部分成功：") + res.succeeded + t(" 成功，") + res.failed + t(" 失败")));

@@ -11,6 +11,11 @@ import (
 	"freetier2api-plugin/internal/state"
 )
 
+// RenewalSaver 只用于参与跨入口续期的供应商。调用时已占用本账号的提交权。
+type RenewalSaver interface {
+	SaveRenewal(context.Context, string, auth.Account, *core.Credential) core.SaveOutcome
+}
+
 // Deps 是任务引擎需要的根层能力。
 type Deps interface {
 	Registry() *core.Registry

@@ -91,8 +91,10 @@ type Service struct {
 	pool     *auth.Pool
 	tasks    *tasks.Service
 
-	quotaMu    sync.RWMutex
-	quotaCache map[string]quotaResult
+	quotaMu       sync.RWMutex
+	quotaCache    map[string]quotaResult
+	quotaSequence uint64
+	quotaReadings map[string]quotaReading
 
 	// quotaRunMu 保护 quotaRun：非 nil 表示有一轮额度查询正在后台执行。
 	// 页面刷新会取消自己的管理 RPC，但后台这一轮要照常跑完（见 quota.go）。

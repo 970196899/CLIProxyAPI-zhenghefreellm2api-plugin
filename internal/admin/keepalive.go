@@ -10,6 +10,7 @@ package admin
 import (
 	"fmt"
 	"net/http"
+	"strings"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
 	"freetier2api-plugin/internal/hostbridge"
@@ -33,7 +34,9 @@ func (s *Service) handleKeepaliveRequest(req pluginapi.ManagementRequest) plugin
 
 	succeeded, failed := 0, 0
 	firstErrMsg := ""
+	counts := make(map[string]int)
 	for _, result := range results {
+		counts[result.Status]++
 		if result.OK {
 			succeeded++
 			continue
@@ -45,6 +48,21 @@ func (s *Service) handleKeepaliveRequest(req pluginapi.ManagementRequest) plugin
 	}
 	message := ""
 	switch {
+	case counts[""] != len(results):
+		var parts []string
+		for _, group := range []struct {
+			label string
+			count int
+		}{
+			{"已保存", counts["saved"]}, {"已交宿主", counts["handed_off"]}, {"未变更", counts["unchanged"]},
+			{"其他账号成功", succeeded - counts["saved"] - counts["handed_off"] - counts["unchanged"]},
+			{"保存异常", counts["save_error"]}, {"续期失败", failed - counts["save_error"]},
+		} {
+			if group.count > 0 {
+				parts = append(parts, fmt.Sprintf("%s %d 个", group.label, group.count))
+			}
+		}
+		message = "续期结果：" + strings.Join(parts, "，")
 	case failed > 0 && succeeded == 0:
 		message = fmt.Sprintf("全部账号续期失败（%s）", firstErrMsg)
 	case failed > 0:

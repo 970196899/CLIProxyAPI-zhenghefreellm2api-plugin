@@ -16,6 +16,7 @@ package tests
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,12 +24,242 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"freetier2api-plugin/cpasdk/pluginabi"
 	"freetier2api-plugin/cpasdk/pluginapi"
 	"freetier2api-plugin/internal/app"
+	"freetier2api-plugin/internal/core"
+	"freetier2api-plugin/internal/hostbridge"
 )
+
+const wbMeterOK = `{"code":0,"data":{"Response":{"Data":{"Accounts":[{"PackageName":"fixture","CapacitySize":10,"CapacityRemain":7}]}}}}`
+
+// 返回宿主实际 HTTP 状态，或管理端结果中可观察到的业务结论。
+func wbFetchQuota(t *testing.T, route string) int {
+	t.Helper()
+	if route == "host" {
+		data, err := testApp.HandleMethod(pluginabi.MethodQuotaFetch, mustMarshal(pluginapi.QuotaFetchRequest{AuthIndex: "fixture-index"}))
+		var pe *core.PluginError
+		if errors.As(err, &pe) {
+			return pe.HTTPStatus
+		}
+		var env struct {
+			OK     bool
+			Result pluginapi.QuotaFetchResponse
+		}
+		if err == nil && json.Unmarshal(data, &env) == nil && env.OK && len(env.Result.Summary) >= 2 && env.Result.Summary[0].Value == 7 {
+			return 200
+		}
+		t.Error("宿主额度响应缺失或不完整")
+		return 0
+	}
+	response := managementCallWithBody(t, "POST", "/quotas", map[string]any{"account_ids": []string{"fixture-index"}})
+	var doc struct {
+		Results []struct {
+			OK, Stale bool
+			Remain    float64
+			Message   string
+		}
+	}
+	if response.StatusCode != 200 || json.Unmarshal(response.Body, &doc) != nil || len(doc.Results) != 1 {
+		t.Error("管理端额度响应不完整")
+		return 0
+	}
+	res := doc.Results[0]
+	if res.OK && !res.Stale && res.Remain == 7 {
+		return 200
+	}
+	if !res.OK && !res.Stale {
+		switch {
+		case strings.Contains(res.Message, "[401]") || strings.Contains(res.Message, "HTTP 401 "):
+			return 401
+		case strings.Contains(res.Message, "hard_credit [402/14018]") || strings.Contains(res.Message, "hard_credit [200/14018]"):
+			return 402
+		case strings.Contains(res.Message, "Forbidden"):
+			return 403
+		}
+	}
+	return 0
+}
+
+func TestWBQuotaRPC401(t *testing.T) {
+	for _, route := range []string{"host", "management"} {
+		for _, tc := range []struct {
+			mode                     string
+			status, queries, refresh int
+		}{
+			{"bridge", 200, 2, 1}, {"native", 200, 2, 1}, {"sameAccess", 401, 1, 1}, {"expiryOnly", 401, 1, 1},
+			{"failed", 401, 1, 1}, {"success", 200, 1, 0}, {"forbidden", 403, 1, 0}, {"credit", 402, 1, 0}, {"creditString", 402, 1, 0},
+		} {
+			t.Run(route+"/"+tc.mode, func(t *testing.T) {
+				h, _ := wbRenewalFixture(t, personalCredentialJSON("cn", "quota"))
+				var queries, refresh, saves atomic.Int32
+				hostbridge.Configure(func(cb, method string, payload any) (json.RawMessage, error) {
+					if method == pluginabi.MethodHostAuthSave {
+						if saves.Add(1) > 1 {
+							panic("重复热更新")
+						}
+						// 宿主未更新，get 仍是原件，磁盘单独可写。
+						return nil, errors.New("模拟热更新失败")
+					}
+					if method != pluginabi.MethodHostHTTPDo {
+						return h.call(cb, method, payload)
+					}
+					var req struct {
+						URL     string
+						Headers http.Header
+					}
+					if err := json.Unmarshal(mustMarshal(payload), &req); err != nil {
+						return nil, err
+					}
+					status, body := 200, wbMeterOK
+					switch {
+					case strings.HasSuffix(req.URL, "/auth/token/refresh"):
+						if refresh.Add(1) > 1 {
+							panic("重复续期")
+						}
+						body = `{"accessToken":"new","refreshToken":"rn"}`
+						switch tc.mode {
+						case "sameAccess":
+							body = `{"accessToken":"at-quota","refreshToken":"rn"}`
+						case "expiryOnly":
+							body = `{"accessToken":"at-quota","expiresIn":90}`
+						case "failed":
+							status, body = 401, `{"code":12153}`
+						}
+					case strings.HasSuffix(req.URL, "/get-user-resource"):
+						n := queries.Add(1)
+						if n > 2 {
+							panic("多余重查")
+						}
+						if n == 1 {
+							if req.Headers.Get("Authorization") != "Bearer at-quota" {
+								t.Error("首次凭证错误")
+							}
+							switch tc.mode {
+							case "success":
+							case "forbidden":
+								return nil, errors.New("host_call_failed: Forbidden")
+							case "credit":
+								body = `{"code":14018}`
+							case "creditString":
+								body = `{"error":{"code":"14018"}}`
+							case "native":
+								status, body = 401, `{}`
+							default:
+								return nil, errors.New("host_call_failed: Unauthorized")
+							}
+						} else if req.Headers.Get("Authorization") != "Bearer new" {
+							t.Error("重查未用本轮新值")
+						}
+					default:
+						panic("非预期业务请求")
+					}
+					return json.Marshal(map[string]any{"StatusCode": status, "Body": []byte(body)})
+				})
+				got := wbFetchQuota(t, route)
+				wantSaves := tc.refresh
+				if tc.mode == "failed" {
+					wantSaves = 0
+				}
+				if got != tc.status || int(queries.Load()) != tc.queries || int(refresh.Load()) != tc.refresh || int(saves.Load()) != wantSaves {
+					t.Errorf("结果/查询/续期/保存=%d/%d/%d/%d，期望 %d/%d/%d/%d", got, queries.Load(), refresh.Load(), saves.Load(), tc.status, tc.queries, tc.refresh, wantSaves)
+				}
+			})
+		}
+	}
+}
+
+func TestWBQuotaJoinsRefresh(t *testing.T) {
+	for _, first := range []string{"host", "manual"} {
+		for _, route := range []string{"host", "management"} {
+			t.Run(first+"/"+route, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					raw := personalCredentialJSON("cn", "waiting")
+					h, _ := wbRenewalFixture(t, raw)
+					ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+					defer cancel()
+					release := make(chan struct{})
+					var queries, exchanges, saves atomic.Int32
+					hostbridge.Configure(func(cb, method string, payload any) (json.RawMessage, error) {
+						if method == pluginabi.MethodHostAuthSave {
+							if saves.Add(1) > 1 {
+								panic("多余保存")
+							}
+							return json.RawMessage(`{}`), nil
+						}
+						if method != pluginabi.MethodHostHTTPDo {
+							return h.call(cb, method, payload)
+						}
+						var req struct {
+							URL     string
+							Headers http.Header
+						}
+						if err := json.Unmarshal(mustMarshal(payload), &req); err != nil {
+							return nil, err
+						}
+						status, body := 200, wbMeterOK
+						switch {
+						case strings.HasSuffix(req.URL, "/auth/token/refresh"):
+							if exchanges.Add(1) > 2 {
+								panic("多余续期")
+							}
+							select {
+							case <-release:
+							case <-ctx.Done():
+								return nil, ctx.Err()
+							}
+							body = `{"accessToken":"new","refreshToken":"rn"}`
+						case strings.HasSuffix(req.URL, "/get-user-resource"):
+							n := queries.Add(1)
+							if n > 2 {
+								panic("多余查询")
+							}
+							want := "Bearer new"
+							if n == 1 {
+								status, body, want = 401, `{}`, "Bearer at-waiting"
+							}
+							if req.Headers.Get("Authorization") != want {
+								t.Error("使用了错误的访问令牌")
+							}
+						default:
+							panic("意外业务请求")
+						}
+						return json.Marshal(map[string]any{"StatusCode": status, "Body": []byte(body)})
+					})
+					leader, quota := make(chan bool, 1), make(chan int, 1)
+					go func() {
+						if first == "host" {
+							_, err := testApp.HandleMethod(pluginabi.MethodAuthRefresh, mustMarshal(pluginapi.AuthRefreshRequest{AuthID: "fixture-index", StorageJSON: []byte(raw)}))
+							leader <- err == nil
+						} else {
+							resp := managementCall(t, "POST", "/keepalive")
+							var reply struct{ OK bool }
+							leader <- json.Unmarshal(resp.Body, &reply) == nil && reply.OK
+						}
+					}()
+					synctest.Wait()
+					go func() { quota <- wbFetchQuota(t, route) }()
+					synctest.Wait()
+					if exchanges.Load() != 1 || queries.Load() != 1 || len(quota) != 0 {
+						t.Error("额度未等待首发续期")
+					}
+					close(release)
+					synctest.Wait()
+					wantSaves := int32(0)
+					if first == "manual" {
+						wantSaves = 1
+					}
+					if len(leader) != 1 || !<-leader || len(quota) != 1 || <-quota != 200 || exchanges.Load() != 1 || queries.Load() != 2 || saves.Load() != wantSaves {
+						t.Errorf("续期/查询/写入=%d/%d/%d", exchanges.Load(), queries.Load(), saves.Load())
+					}
+				})
+			})
+		}
+	}
+}
 
 // traeQuotaFixture 是 Trae 额度接口的最小响应（product_type=2 为积分包）。
 const traeQuotaFixture = `{"user_entitlement_pack_list":[

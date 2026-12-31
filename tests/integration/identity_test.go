@@ -6,9 +6,59 @@ import (
 	"strings"
 	"testing"
 
+	"context"
+	"encoding/json"
+	"freetier2api-plugin/cpasdk/pluginabi"
+	"freetier2api-plugin/internal/auth"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 )
+
+func TestWBIdentityAliases(t *testing.T) {
+	h := installFakeHost(t)
+	setupTestPlugin(t)
+	p := auth.NewPool(testApp.Registry(), nil)
+	match, ok := any(p).(interface {
+		MatchAccount(context.Context, string, string, string, *core.Credential) (auth.Account, error)
+	})
+	if !ok {
+		t.Fatal("缺少跨入口身份核对")
+	}
+	const file = "workbuddycn-full-id.json"
+	raw := personalCredentialJSON("cn", "one")
+	h.addAccount("index", file, raw)
+	h.addAccount("index2", "workbuddycn-other.json", strings.ReplaceAll(personalCredentialJSON("cn", "two"), "账号two", "账号one"))
+	h.addAccount("index3", "workbuddyglobal-other.json", personalCredentialJSON("global", "one"))
+	ambiguous := false
+	hostbridge.Configure(func(cb, method string, payload any) (json.RawMessage, error) {
+		if method == pluginabi.MethodHostAuthList {
+			entries := h.SnapshotAuthFiles()
+			entries[0].ID = "short"
+			if ambiguous {
+				entries[1].ID = "short"
+			}
+			return json.Marshal(entries)
+		}
+		return h.call(cb, method, payload)
+	})
+	for _, alias := range []string{"index", "short", file, "workbuddycn-full-id"} {
+		cred, _ := testApp.Registry().ParseCredential([]byte(raw), alias, nil)
+		acc, err := match.MatchAccount(t.Context(), testCallbackID, alias, "workbuddycn", cred)
+		if err != nil || acc.Credential.FileIDValue() != "workbuddycn-full-id" || acc.Entry.AuthIndex != "index" || len(acc.RawJSON) == 0 {
+			t.Fatalf("未归一 %s: %v", alias, err)
+		}
+	}
+	cred, _ := testApp.Registry().ParseCredential([]byte(raw), "short", nil)
+	for _, alias := range []string{"index2", "index3", "账号one", "workbuddycn-ful"} {
+		if _, err := match.MatchAccount(t.Context(), testCallbackID, alias, "workbuddycn", cred); err == nil {
+			t.Fatalf("错误接纳 %s", alias)
+		}
+	}
+	ambiguous = true
+	if _, err := match.MatchAccount(t.Context(), testCallbackID, "short", "workbuddycn", cred); err == nil {
+		t.Error("截断 ID 歧义未拒绝")
+	}
+}
 
 // 模拟宿主对同一条账号记录给出的三种标识（真实取值形态）。
 func TestAccountIdentityIsStableAcrossPaths(t *testing.T) {

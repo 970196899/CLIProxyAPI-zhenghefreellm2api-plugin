@@ -7,6 +7,7 @@ package app
 // 登录协议与续期链路由各供应商实现；根层只做路由、错误分类与状态码映射。
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
+	"freetier2api-plugin/internal/auth"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 	"freetier2api-plugin/internal/logger"
@@ -102,7 +104,7 @@ func buildAuthDataFor(vendor core.Vendor, credential *core.Credential, fileName 
 		// 兜底用账号身份（文件名）；上游 UID 不是身份标识，不该出现在这里。
 		id = credential.FileIDValue()
 	}
-	storage, errStorage := ensureVendorField(storageJSON, vendor.ID())
+	storage, errStorage := ensureStorageVendor(storageJSON, vendor)
 	if errStorage != nil {
 		return pluginapi.AuthData{}, errStorage
 	}
@@ -120,6 +122,23 @@ func buildAuthDataFor(vendor core.Vendor, credential *core.Credential, fileName 
 		// 让宿主在启动后不久就驱动一次刷新校验。
 		NextRefreshAfter: time.Now().Add(authRefreshInterval),
 	}, nil
+}
+
+// 参与续期的原件只能改写已知键，不能让未知数值经 float64 往返。
+func ensureStorageVendor(raw []byte, v core.Vendor) ([]byte, error) {
+	if _, ok := core.As[core.RenewalProvider](v); !ok {
+		return ensureVendorField(raw, v.ID())
+	}
+	var doc map[string]json.RawMessage
+	if json.Unmarshal(raw, &doc) != nil || doc == nil {
+		return nil, core.ErrRenewalSave
+	}
+	var id string
+	if json.Unmarshal(doc[core.VendorKey], &id) == nil && strings.EqualFold(strings.TrimSpace(id), v.ID()) {
+		return raw, nil
+	}
+	doc[core.VendorKey], _ = json.Marshal(v.ID())
+	return json.MarshalIndent(doc, "", "  ")
 }
 
 // ensureVendorField 保证凭证 JSON 里带 vendor 字段。
@@ -208,7 +227,7 @@ func (a *App) handleAuthRefresh(request []byte) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(hostbridge.WithCallbackID(context.Background(), rpc.HostCallbackID), authRefreshHTTPTimeout)
 	defer cancel()
 
-	credential, errCredential := a.credentialForAuth(ctx, rpc.HostCallbackID, rpc.StorageJSON, rpc.AuthID, rpc.Attributes)
+	credential, errCredential := a.resolveCredential(ctx, rpc.HostCallbackID, rpc.StorageJSON, rpc.AuthID, rpc.Attributes, true)
 	if errCredential != nil {
 		return nil, core.NewPluginError("credential_missing", errCredential.Error(), http.StatusUnauthorized)
 	}
@@ -218,6 +237,9 @@ func (a *App) handleAuthRefresh(request []byte) ([]byte, error) {
 			"credential has no resolvable vendor", http.StatusUnauthorized)
 	}
 
+	if provider, ok := core.As[core.RenewalProvider](vendor); ok {
+		return a.refreshWithHost(ctx, rpc, vendor, provider.Renewals(), credential)
+	}
 	updated, refreshed, errRefresh := core.RefreshVendor(vendor, ctx, credential)
 	if errRefresh != nil {
 		if isCredentialRejected(errRefresh) {
@@ -255,6 +277,91 @@ func (a *App) handleAuthRefresh(request []byte) ([]byte, error) {
 	})
 }
 
+// refreshWithHost 的首发交付在 Do 的提交区完成，等待者必须在各自交付时重新构包。
+func (a *App) refreshWithHost(ctx context.Context, rpc authRefreshRPCRequest, v core.Vendor, r *core.Renewals, before *core.Credential) ([]byte, error) {
+	if before.FileIDValue() == "" || rpc.AuthID == "" {
+		return nil, core.ErrRenewalStale
+	}
+	prior, ready := r.Current(before)
+	var original renewalRecord
+	if ready {
+		var err error
+		original, err = a.renewalOriginal(ctx, rpc.HostCallbackID, rpc.AuthID, before)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var data []byte
+	res, err := r.Do(ctx, v, before, core.RenewalHost, func(next core.RenewalResult) (core.SaveOutcome, error) {
+		if next.Changed {
+			a.pool.InvalidateAccount(before.FileIDValue())
+		}
+		var buildErr error
+		data, buildErr = a.renewalResponse(ctx, rpc, v, next, authRefreshInterval, before, original.host, original.disk)
+		if buildErr != nil {
+			return core.SaveOutcome{Hot: core.SaveFailed, Disk: core.SaveNA}, buildErr
+		}
+		return core.SaveOutcome{Hot: core.SaveHandedOff, Disk: core.SaveNA}, nil
+	})
+	switch {
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
+	case err == nil && !res.Reused:
+		return data, nil
+	case err == nil || errors.Is(err, core.ErrRenewalSave) && res.Reused && res.Source != core.RenewalHost:
+		// 保活落盘异常不撤销已经换取的新值；交付给宿主不冒充插件已保存。
+		return a.deliverRenewal(ctx, rpc, v, res)
+	case isCredentialRejected(err):
+		return nil, core.ToPluginError(err)
+	case errors.Is(err, core.ErrRenewalStale) || res.Credential != nil:
+		return nil, err
+	default:
+		// 上游暂时失败：保留原延后策略，但不能把过时的请求原件退给宿主。
+		return a.deliverAfter(ctx, rpc, v, prior, authRefreshRetryAfter)
+	}
+}
+
+func (a *App) deliverRenewal(ctx context.Context, rpc authRefreshRPCRequest, v core.Vendor, res core.RenewalResult) ([]byte, error) {
+	return a.deliverAfter(ctx, rpc, v, res, authRefreshInterval)
+}
+
+func (a *App) deliverAfter(ctx context.Context, rpc authRefreshRPCRequest, v core.Vendor, res core.RenewalResult, delay time.Duration) ([]byte, error) {
+	r := a.renewals(res.Credential)
+	if r == nil || res.Credential.VendorIDValue() != v.ID() {
+		return nil, core.ErrRenewalStale
+	}
+	var data []byte
+	err := r.Deliver(ctx, res.Credential.FileIDValue(), res.Ticket, func(current core.RenewalResult) error {
+		var err error
+		data, err = a.renewalResponse(ctx, rpc, v, current, delay)
+		return err
+	})
+	return data, err
+}
+
+// 调用者已持本账号提交权，不能再经账号池的缓存回填路径取得同一个锁。
+func (a *App) renewalResponse(ctx context.Context, rpc authRefreshRPCRequest, v core.Vendor, current core.RenewalResult, delay time.Duration, known ...*core.Credential) ([]byte, error) {
+	original, err := a.renewalOriginal(ctx, rpc.HostCallbackID, rpc.AuthID, current.Credential, known...)
+	if err != nil {
+		return nil, err
+	}
+	storage := original.raw
+	if current.Changed || !auth.SameSnapshot(original.host, current.Credential) {
+		storage, err = mergeVendorStorage(storage, current.Credential, v)
+		if err != nil {
+			return nil, core.ErrRenewalSave
+		}
+	}
+	record, err := a.refreshedAuthData(rpc, storage, current.Credential)
+	if err != nil {
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	return core.OKEnvelope(pluginapi.AuthRefreshResponse{Auth: record, NextRefreshAfter: time.Now().Add(delay)})
+}
+
 // mergeVendorStorage 把刷新后的凭证合并回原始 StorageJSON。
 //
 // 合并逻辑**交给供应商自己**（经 core.StorageMerger 可选接口）：各家的 JSON
@@ -272,7 +379,7 @@ func mergeVendorStorage(original []byte, credential *core.Credential, vendor cor
 	if errMerge != nil {
 		return nil, errMerge
 	}
-	return ensureVendorField(merged, vendor.ID())
+	return ensureStorageVendor(merged, vendor)
 }
 
 // refreshedAuthData 在刷新后重建凭证记录，保留宿主侧的既有字段。
@@ -315,6 +422,8 @@ func isCredentialRejected(err error) bool {
 type credentialCacheEntry struct {
 	credential *core.Credential
 	fetchedAt  time.Time
+	version    uint64
+	ticket     core.RenewalTicket
 }
 
 // credentialForAuth 取回某个账号的凭证。
@@ -328,32 +437,131 @@ type credentialCacheEntry struct {
 // 供应商归属由凭证自身决定（vendor 字段 → 文件名 → 内容嗅探），
 // 因此这里不需要调用方指定供应商，新增供应商也不必改本函数。
 func (a *App) credentialForAuth(ctx context.Context, callbackID string, storageJSON []byte, authID string, attributes map[string]string) (*core.Credential, error) {
+	return a.resolveCredential(ctx, callbackID, storageJSON, authID, attributes, false)
+}
+
+func (a *App) resolveCredential(ctx context.Context, callbackID string, storageJSON []byte, authID string, attributes map[string]string, forRefresh bool) (*core.Credential, error) {
+	id := strings.TrimSpace(authID)
+	var credential *core.Credential
 	if len(storageJSON) > 0 {
-		if credential, okParse := a.registry.ParseCredential(storageJSON, authID, attributes); okParse {
-			return credential, nil
-		}
+		credential, _ = a.registry.ParseCredential(storageJSON, id, attributes)
 	}
-	if trimmed := strings.TrimSpace(authID); trimmed != "" {
-		if cached, okCache := a.cachedCredential(trimmed); okCache {
-			return cached, nil
+	inline := credential != nil
+	if inline && (id == "" || auth.IsPoolLookup(ctx)) {
+		return credential, nil
+	}
+	var version uint64
+	if !inline && id != "" {
+		if a.pool != nil {
+			version = a.pool.ReadVersion()
 		}
-		raw, errFetch := hostbridge.FetchAuthJSON(ctx, callbackID, trimmed, a.registry)
-		if errFetch == nil && len(raw) > 0 {
-			if credential, okParse := a.registry.ParseCredential(raw, trimmed, attributes); okParse {
-				a.storeCredential(trimmed, credential)
-				return credential, nil
+		credential, _ = a.cachedCredential(id)
+		if credential == nil {
+			raw, err := hostbridge.FetchAuthJSON(ctx, callbackID, id, a.registry)
+			if err == nil && len(raw) > 0 {
+				credential, _ = a.registry.ParseCredential(raw, id, attributes)
+			}
+			if credential != nil && a.renewals(credential) == nil {
+				a.storeCredential(id, credential)
 			}
 		}
 	}
-	return nil, fmt.Errorf("credential is not available for auth %s", authID)
+	if credential == nil {
+		return nil, fmt.Errorf("credential is not available for auth %s", authID)
+	}
+	r := a.renewals(credential)
+	if r == nil {
+		return credential, nil
+	}
+	entry, err := a.pool.FindAccount(ctx, callbackID, id)
+	if err != nil {
+		// 没有可验证的账号身份时，允许请求携带的独立凭证用于对话，不入共享槽。
+		if inline && !errors.Is(err, core.ErrRenewalStale) {
+			credential.SetFileID("")
+			return credential, nil
+		}
+		return nil, err
+	}
+	fileID := hostbridge.AccountIdentity(entry)
+	if inline {
+		credential.SetFileID(fileID)
+		if _, ok := r.Current(credential); ok && core.FileIDFromFileName(id) == fileID {
+			return credential, nil
+		}
+	}
+	account, err := a.pool.ReadAccount(ctx, callbackID, entry, credential.VendorIDValue(), credential)
+	if err != nil {
+		return nil, err
+	}
+	// 仅供 Do 判代、入队，不能拿这个值直接发请求或回填缓存。
+	// 提交期间 Current 故意不可见，此时等待写锁再入队会漏掉未轮换的在途结果。
+	if forRefresh {
+		if inline {
+			return credential, nil
+		}
+		return account.Credential, nil
+	}
+	if inline {
+		if _, ok := r.Current(credential); !ok {
+			return nil, core.ErrRenewalStale
+		}
+		return credential, nil
+	}
+	// 索引可能重用；不能给缓存中的对象改 FileID，也不能把旧请求改签为新一代。
+	if !a.pool.ReadValid(fileID, version) {
+		return nil, core.ErrRenewalStale
+	}
+	credential, ok := a.registry.ParseCredential(account.RawJSON, fileID, attributes)
+	if !ok {
+		return nil, core.ErrRenewalStale
+	}
+	observed, ok := r.Current(credential)
+	if !ok {
+		return nil, core.ErrRenewalStale
+	}
+	if auth.SameSnapshot(credential, observed.Credential) {
+		err = r.Deliver(ctx, fileID, observed.Ticket, func(current core.RenewalResult) error {
+			if current.Ticket == observed.Ticket && a.pool.ReadValid(fileID, version) {
+				a.credentialMu.Lock()
+				a.credentialCache[id] = credentialCacheEntry{credential: credential, fetchedAt: time.Now(), version: version, ticket: observed.Ticket}
+				a.credentialMu.Unlock()
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return credential, nil
+}
+
+func (a *App) renewals(c *core.Credential) *core.Renewals {
+	if a.registry != nil && c != nil {
+		v, _ := a.registry.ByID(c.VendorIDValue())
+		if provider, ok := core.As[core.RenewalProvider](v); ok {
+			return provider.Renewals()
+		}
+	}
+	return nil
 }
 
 func (a *App) cachedCredential(authID string) (*core.Credential, bool) {
 	a.credentialMu.Lock()
-	defer a.credentialMu.Unlock()
 	entry, okEntry := a.credentialCache[authID]
+	a.credentialMu.Unlock()
 	if !okEntry || time.Since(entry.fetchedAt) > credentialCacheTTL {
 		return nil, false
+	}
+	if r := a.renewals(entry.credential); r != nil {
+		current, ok := r.Current(entry.credential)
+		if !ok || current.Ticket != entry.ticket || !a.pool.ReadValid(entry.credential.FileIDValue(), entry.version) {
+			a.credentialMu.Lock()
+			if a.credentialCache[authID] == entry {
+				delete(a.credentialCache, authID)
+			}
+			a.credentialMu.Unlock()
+			return nil, false
+		}
 	}
 	return entry.credential, true
 }
@@ -528,6 +736,24 @@ func (a *App) handleAuthLoginPoll(request []byte) ([]byte, error) {
 				Status:  pluginapi.AuthLoginStatusError,
 				Message: errLimit.Error(),
 			})
+		}
+		if provider, ok := core.As[core.RenewalProvider](vendor); ok {
+			credential, err := vendor.Parse(response.Auth.StorageJSON, response.Auth.FileName)
+			if err != nil {
+				return nil, err
+			}
+			id := credential.FileIDValue()
+			r := provider.Renewals()
+			if err = r.WithWrite(ctx, id, func() error {
+				if r.Bind(credential) == 0 {
+					return core.ErrRenewalStale
+				}
+				r.Events(credential).Record(core.SafeEvent{Stage: "authorization", Reason: "success"})
+				a.pool.InvalidateAccount(id)
+				return nil
+			}); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return core.OKEnvelope(response)
@@ -706,6 +932,163 @@ func (a *App) firstVendorForRegion(region string) (core.Vendor, bool) {
 }
 
 // ---- 凭证写回（原 credentials.go） ----
+
+// 宿主可能已经接收新凭证，而文件仍是同一授权的旧代。只在换取前确认归属；
+// 提交中 Current 不公开 pending，故需用这次已核实的快照复核，而不是重新 Bind。
+func (a *App) confirmRenewalDisk(item auth.Account) *core.Credential {
+	path := core.FirstNonEmpty(item.FilePath, item.Entry.Path)
+	r := a.renewals(item.Credential)
+	if path == "" || r == nil {
+		return nil
+	}
+	current, ok := r.Current(item.Credential)
+	if !ok {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	disk, ok := a.registry.ParseCredential(raw, item.Credential.FileIDValue(), nil)
+	if !ok {
+		return nil
+	}
+	if observed, ok := r.Current(disk); ok && observed.Ticket == current.Ticket {
+		return disk
+	}
+	return nil
+}
+
+type renewalRecord struct {
+	entry       core.HostAuth
+	path        string
+	raw, onDisk []byte
+	host, disk  *core.Credential
+}
+
+// 从宿主和物理文件直接复核，不走缓存、不建立新授权，也不重入写入闸。
+func (a *App) renewalOriginal(ctx context.Context, callbackID, lookup string, target *core.Credential, known ...*core.Credential) (renewalRecord, error) {
+	var rec renewalRecord
+	if err := ctx.Err(); err != nil {
+		return rec, err
+	}
+	id := target.FileIDValue()
+	entry, err := a.pool.FindAccount(ctx, callbackID, lookup)
+	if err != nil || id == "" || hostbridge.AccountIdentity(entry) != id {
+		return rec, core.ErrRenewalStale
+	}
+	rec.entry = entry
+	raw, path, _ := hostbridge.AuthJSONAndPath(ctx, callbackID, entry.AuthIndex)
+	rec.path = core.FirstNonEmpty(path, entry.Path)
+	if rec.path != "" {
+		info, err := os.Lstat(rec.path)
+		if err != nil || !info.Mode().IsRegular() || !strings.EqualFold(core.FileIDFromFileName(filepath.Base(rec.path)), id) || (entry.Path != "" && entry.Path != rec.path) {
+			return rec, core.ErrRenewalStale
+		}
+		if rec.onDisk, err = os.ReadFile(rec.path); err != nil {
+			return rec, core.ErrRenewalStale
+		}
+		if len(raw) == 0 {
+			raw = rec.onDisk
+		}
+	}
+	parse := func(data []byte) *core.Credential {
+		c, ok := a.registry.ParseCredential(data, id, nil)
+		if !ok || c.VendorIDValue() != target.VendorIDValue() || c.RegionValue() != target.RegionValue() {
+			return nil
+		}
+		if auth.SameSnapshot(c, target) {
+			return c
+		}
+		for _, previous := range known {
+			if auth.SameSnapshot(c, previous) {
+				return c
+			}
+		}
+		if r := a.renewals(target); r != nil {
+			if _, ok := r.Current(c); ok {
+				return c
+			}
+		}
+		return nil
+	}
+	rec.raw, rec.host = raw, parse(raw)
+	if rec.path != "" {
+		rec.disk = parse(rec.onDisk)
+		// 宿主仍在用旧原文而磁盘只改了非凭证字段时，以现有文件为底。
+		// 不能反过来用落后一代的文件覆盖宿主已更新的授权。
+		if auth.SameSnapshot(rec.disk, rec.host) {
+			rec.raw = rec.onDisk
+		}
+	}
+	if rec.host == nil || rec.path != "" && rec.disk == nil {
+		return rec, core.ErrRenewalStale
+	}
+	return rec, ctx.Err()
+}
+
+func (a *App) saveRenewal(ctx context.Context, callbackID string, item auth.Account, next, disk *core.Credential) core.SaveOutcome {
+	out := core.SaveOutcome{Hot: core.SaveSkipped, Disk: core.SaveSkipped}
+	id := next.FileIDValue()
+	if id == "" || hostbridge.AccountIdentity(item.Entry) != id || ctx.Err() != nil {
+		return out
+	}
+	defer a.pool.InvalidateAccount(id)
+	before, ok := a.registry.ParseCredential(item.RawJSON, id, nil)
+	if !ok || !auth.SameSnapshot(before, item.Credential) || item.Vendor.ID() != next.VendorIDValue() {
+		return out
+	}
+	read := func() (renewalRecord, error) {
+		return a.renewalOriginal(ctx, callbackID, id, next, before, disk)
+	}
+	original, err := read()
+	if err != nil || original.path != core.FirstNonEmpty(item.FilePath, item.Entry.Path) {
+		return out
+	}
+	name := authWriteName(original.entry, original.path)
+	if filepath.Base(name) != name || core.FileIDFromFileName(name) != id {
+		return out
+	}
+	payload, err := mergeVendorStorage(original.raw, next, item.Vendor)
+	if err != nil || ctx.Err() != nil {
+		return out
+	}
+	payload, err = hostbridge.SaveAuth(callbackID, name, payload)
+	out.Hot = core.SaveOK
+	if err != nil {
+		out.Hot = core.SaveFailed
+	}
+	if ctx.Err() != nil {
+		return out
+	}
+	out.Disk = core.SaveFailed
+	if original.path == "" {
+		return out
+	}
+	// 热更新失败也要独立落盘，且只能使用宿主边界实际对齐过的同一份字节。
+	tmp, err := os.CreateTemp(filepath.Dir(original.path), ".renewal-*")
+	if err != nil {
+		return out
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(payload)
+	if closeErr := tmp.Close(); writeErr != nil || closeErr != nil {
+		return out
+	}
+	latest, err := read()
+	if ctx.Err() != nil {
+		out.Disk = core.SaveSkipped
+		return out
+	}
+	if err != nil || latest.path != original.path || latest.entry.Name != original.entry.Name ||
+		!bytes.Equal(latest.onDisk, original.onDisk) && !bytes.Equal(latest.onDisk, payload) {
+		return out
+	}
+	if bytes.Equal(latest.onDisk, payload) || os.Rename(tmp.Name(), original.path) == nil {
+		out.Disk = core.SaveOK
+	}
+	return out
+}
 
 // saveRefreshedCredential 把续期后的凭证写回宿主与磁盘。
 //

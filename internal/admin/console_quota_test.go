@@ -74,3 +74,17 @@ func TestConsolePageShowsPendingGrant(t *testing.T) {
 		t.Fatal("pending grant must not be added into remain")
 	}
 }
+
+func TestWBPanelQuotaDOM(t *testing.T) {
+	runWBAccountPage(t, `
+const quota={ok:true,credit_available:true,has_total:true,remain:25.25,total:560,stale:true,fetched_at:'2031-02-01T10:30:00+08:00',expiries:[
+ {day:'2031-02-02',at:'2031-02-02T08:01:30+08:00',day_total:20.25,remain:10.25},
+ {day:'2031-02-02',at:'2031-02-02T09:05:00+08:00',day_total:20.25,remain:10},
+ {remain:5,day_total:5}]};
+let row=render([{...account,quota}])[1];assert.equal(row.children.length,8);let c=row.children[5];
+for(const text of ['25.25 / 560','非实时','2031-02-02','小计','08:01:30','09:05:00','10.25','到期时间未知'])assert(c.textContent.includes(text),text);
+assert.equal(c.textContent.split('20.25').length,2);assert(c.title.includes('2031-02-01 10:30:00'));assert(c.textContent.indexOf('08:01:30')<c.textContent.indexOf('09:05:00'));
+row=render([{...account,quota:{ok:false,credit_available:false,message:'PRIVATE-WB'}}])[1];assert(row.textContent.includes('未提供模型积分'));assert(!row.textContent.includes('0%'));assert(!row.textContent.includes('PRIVATE-WB'));
+language='en';row=render([{...account,quota}])[1];assert(row.textContent.includes('Unknown expiry'));assert(row.textContent.includes('Subtotal'));
+`)
+}

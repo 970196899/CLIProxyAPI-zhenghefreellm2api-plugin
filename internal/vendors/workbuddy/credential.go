@@ -255,10 +255,18 @@ func (c *Credential) DeviceTokenValue() string {
 	return c.DeviceToken
 }
 
-// ApplyTokenRefresh 写回刷新结果。
-//
-// 采用「两段式快照校验」：调用方在发起网络请求前取快照，拿到响应后在本方法里
-// 比对当前值是否仍是快照——若已被并发刷新过，则放弃写回，避免用旧响应覆盖新值。
+// refreshCopy 不携带锁和文件路径；网络交换不得在提交前写入原文件。
+func (c *Credential) refreshCopy() *Credential {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return &Credential{
+		AccessToken: c.AccessToken, RefreshToken: c.RefreshToken, ExpiresAt: c.ExpiresAt,
+		Domain: c.Domain, realm: c.realm, UID: c.UID, EnterpriseID: c.EnterpriseID,
+		Nickname: c.Nickname, DeviceToken: c.DeviceToken,
+	}
+}
+
+// ApplyTokenRefresh 只更新本次响应提供的有效字段。
 func (c *Credential) ApplyTokenRefresh(accessToken, refreshToken, domain string, expiresAt int64) {
 	if c == nil {
 		return
@@ -354,42 +362,50 @@ func (c *Credential) StorageJSON() ([]byte, error) {
 // 基于原文件合并而不是从头构造：CPA 的 auth 文件里可能有用户自己维护的
 // disabled / prefix / proxy_url / note / weight 等字段，重建会静默丢掉它们。
 func MergeStorageJSON(original []byte, cred *Credential) ([]byte, error) {
-	updated, errCred := cred.StorageJSON()
-	if errCred != nil {
-		return original, errCred
-	}
 	if len(original) == 0 {
-		return updated, nil
+		return cred.StorageJSON()
 	}
-	var existing map[string]any
-	if errUnmarshal := json.Unmarshal(original, &existing); errUnmarshal != nil {
-		// 原文件不是对象（或已损坏）：退回整体替换。
-		return updated, nil
+	var root, auth map[string]json.RawMessage
+	if cred == nil || json.Unmarshal(original, &root) != nil || root == nil {
+		return original, fmt.Errorf("invalid credential for merge")
 	}
-	var fresh map[string]any
-	if errUnmarshal := json.Unmarshal(updated, &fresh); errUnmarshal != nil {
-		return original, errUnmarshal
-	}
-	mergeMaps(existing, fresh)
-	// 兜底：无论原文件有没有 type，合并结果都要带它。
-	// 用户从别处复制进来的旧凭证常常缺这个字段，补上后归属就确定了。
-	if _, okType := existing["type"]; !okType {
-		existing["type"] = ProviderKey
-	}
-	return json.MarshalIndent(existing, "", "  ")
-}
-
-// mergeMaps 把 src 的键值递归合并进 dst（src 优先）。
-func mergeMaps(dst, src map[string]any) {
-	for key, value := range src {
-		if srcMap, okSrc := value.(map[string]any); okSrc {
-			if dstMap, okDst := dst[key].(map[string]any); okDst {
-				mergeMaps(dstMap, srcMap)
-				continue
-			}
+	if raw, ok := root["auth"]; ok {
+		if err := json.Unmarshal(raw, &auth); err != nil {
+			return original, fmt.Errorf("invalid credential auth object: %w", err)
 		}
-		dst[key] = value
 	}
+	// 与解析时一样优先使用非空 auth 对象；已有的顶层镜像也必须同步更新。
+	n := cred.refreshCopy()
+	set := func(key string, value any) {
+		encoded, _ := json.Marshal(value) // 仅传入 string 和 int64。
+		if auth != nil {
+			auth[key] = encoded
+		}
+		if _, present := root[key]; auth == nil || present {
+			root[key] = encoded
+		}
+	}
+	if n.AccessToken != "" {
+		set("accessToken", n.AccessToken)
+	}
+	if n.RefreshToken != "" {
+		set("refreshToken", n.RefreshToken)
+	}
+	if n.ExpiresAt > 0 {
+		set("expiresAt", n.ExpiresAt)
+	}
+	if n.Domain != "" {
+		set("domain", n.Domain)
+	}
+	if auth != nil {
+		encoded, err := json.Marshal(auth)
+		if err != nil {
+			return original, err
+		}
+		root["auth"] = encoded
+	}
+	root["type"], _ = json.Marshal(ProviderKey)
+	return json.MarshalIndent(root, "", "  ")
 }
 
 // SaveCredentialFile 原子写回凭证文件。

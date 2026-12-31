@@ -155,8 +155,16 @@ type apiEnvelope struct {
 // 错误处理：HTTP ≥400 走 Classify；HTTP 成功但业务 code 非 0 也走 Classify
 // （把 msg 当正文）。返回的是信封里的 data 部分。
 func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
+	meter := false
+	switch req.URL.Path {
+	case billingMeterPath, billingMeterPathV2, enterpriseUsagePath, enterpriseUsagePathV2:
+		meter = true
+	}
 	resp, errDo := c.shortClient().Do(req)
 	if errDo != nil {
+		if meter && req.Context().Err() == nil {
+			errDo = meterRPCError(errDo)
+		}
 		return nil, fmt.Errorf("request %s: %w", req.URL.Path, errDo)
 	}
 	defer closeBody(resp.Body)
@@ -165,6 +173,11 @@ func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
 	if errRead != nil {
 		// 半截 body 不进 Classify：网络问题不该被当成账号问题罚号。
 		return nil, fmt.Errorf("read %s response: %w", req.URL.Path, errRead)
+	}
+	if meter {
+		if failure := meterCreditFailure(resp.StatusCode, body); failure != nil {
+			return nil, failure
+		}
 	}
 	return unwrapEnvelope(resp.StatusCode, string(body), resp.Header)
 }
@@ -288,7 +301,7 @@ type ChatRequest struct {
 type ChatResult struct {
 	// Response 是非流式聚合后的响应体（流式调用时为空）。
 	Response []byte
-	// Stats 是流式统计（非流式调用时为零值）。
+	// Stats 保存本次响应的上游终态。
 	Stats StreamStats
 	// Credential 是实际使用的凭证（可能被刷新过）。
 	Credential *Credential
@@ -335,11 +348,17 @@ func (c *Client) ChatStream(req ChatRequest) (io.ReadCloser, error) {
 	resp, errDo := c.chatClient(chatHeaderTimeout).Do(httpReq)
 	if errDo != nil {
 		// 传输层错误：不是账号问题（不产生分类副作用），但换号重试有意义。
+		if errors.Is(errDo, context.Canceled) {
+			return nil, errDo
+		}
 		return nil, transientError(errDo)
 	}
 	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, apiBodyLimit))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, apiBodyLimit))
 		closeBody(resp.Body)
+		if errors.Is(readErr, context.Canceled) {
+			return nil, readErr
+		}
 		return nil, enrichClassifyError(resp.StatusCode, string(body), resp.Header)
 	}
 	return resp.Body, nil
@@ -364,15 +383,16 @@ func (c *Client) Chat(req ChatRequest) (*ChatResult, error) {
 	}
 	defer closeBody(reader)
 
-	aggregated, errAggregate := Aggregate(reader)
+	var outcome chatOutcome
+	aggregated, errAggregate := outcome.aggregate(reader)
 	if errAggregate != nil {
 		if IsEmptyStreamError(errAggregate) {
 			return nil, &core.Failure{Kind: core.FailureKindServer, Status: http.StatusBadGateway,
-				Msg: "upstream stream contained no valid data events (upstream_parse)"}
+				Code: "empty", Msg: "upstream stream contained no valid data events (upstream_parse)"}
 		}
 		return nil, errAggregate
 	}
-	return &ChatResult{Response: aggregated, Credential: req.Credential}, nil
+	return &ChatResult{Response: aggregated, Stats: outcome.stats, Credential: req.Credential}, nil
 }
 
 // Region 是 CodeBuddy 的部署域。
@@ -921,6 +941,7 @@ func v3ConfigDomain(cred *Credential) string {
 //
 // 单独定义是为了让调用方区分「上游空流」（上游缺陷，该报错）
 // 与「客户端断连导致的写失败」（正常现象，不该报错）。
+var errChatRead = errors.New("read upstream stream")
 var errEmptyStream = errors.New("upstream stream contained no valid data events")
 
 // IsEmptyStreamError 报告错误是否为上游空流。
@@ -972,6 +993,7 @@ type streamFrame struct {
 type streamChoice struct {
 	Index        int             `json:"index"`
 	Delta        *streamDelta    `json:"delta,omitempty"`
+	Message      *streamDelta    `json:"message,omitempty"`
 	FinishReason json.RawMessage `json:"finish_reason"`
 }
 
@@ -1007,7 +1029,7 @@ const defaultStreamFrameID = "chatcmpl-wb2api"
 
 // decodeStreamFrame 把上游帧解成下发形态。
 //
-// 解码失败返回 false，由调用方原样透传。
+// 解码失败返回 false，避免下发未经过白名单的内容。
 func decodeStreamFrame(payload string) (streamFrame, bool) {
 	var frame streamFrame
 	if errUnmarshal := json.Unmarshal([]byte(payload), &frame); errUnmarshal != nil {
@@ -1047,115 +1069,223 @@ func isEmptyJSONValue(raw json.RawMessage) bool {
 	return false
 }
 
-// Stream 读取上游 SSE 并把规范化后的帧交给 emit。
-//
-// 行为要点：
-//   - 收到 `[DONE]` 后停止读取，之后的数据一律忽略；
-//   - 明确的积分耗尽作为调度错误返回；其他 error 帧原样透传；
-//   - 白名单重建其余帧；
-//   - 全程零有效数据帧 → 返回 errEmptyStream。
+// chatOutcome 在同一条读取路径判定终态。流式不缓存正文，只保留工具分片用于完整性判定。
+type chatOutcome struct {
+	stats                 StreamStats
+	id                    string
+	created               int64
+	text, reasoning       strings.Builder
+	hasText, hasReasoning bool
+	tools                 []any
+	function              map[string]any
+	seenNames             map[int]bool
+}
+
 func Stream(body io.Reader, opts StreamOptions) (StreamStats, error) {
-	var stats StreamStats
+	var out chatOutcome
+	err := out.read(body, opts, false)
+	return out.stats, err
+}
+
+func (o *chatOutcome) read(body io.Reader, opts StreamOptions, aggregate bool) error {
 	if body == nil {
-		return stats, errEmptyStream
+		return errEmptyStream
 	}
-
 	scanner := bufio.NewScanner(body)
-	// 上游的单帧可能很长（工具参数、长文本），默认 64KB 会截断。
 	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-
-	firstID := ""
-	seenToolName := map[int]bool{}
-	sawAny := false
-
+	o.seenNames = make(map[int]bool)
+	errorEvent := false
 	for scanner.Scan() {
-		line := strings.TrimRight(scanner.Text(), "\r")
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, ":") {
 			continue
 		}
-		// SSE 注释行（`: heartbeat` 之类）直接丢弃：宿主会给载荷补上 `data: `
-		// 前缀，转发出去就变成 `data: : heartbeat` 这种非法帧，严格客户端会
-		// 直接解析失败。注释行按 SSE 规范本来就该被忽略。
-		if strings.HasPrefix(trimmed, ":") {
-			continue
-		}
-		// 其它非 data: 行（event: / id: / retry:）原样下发，保持上游的帧结构。
-		if !strings.HasPrefix(trimmed, "data:") {
-			if errEmit := opts.emit([]byte(line)); errEmit != nil {
-				return stats, errEmit
+		if event, ok := strings.CutPrefix(line, "event:"); ok {
+			if strings.TrimSpace(event) == "error" {
+				errorEvent = true
 			}
 			continue
 		}
-
-		payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-		if payload == "[DONE]" {
-			stats.SawDone = true
-			break
+		raw, sse := strings.CutPrefix(line, "data:")
+		if !sse && !strings.HasPrefix(line, "{") {
+			continue
 		}
+		payload := strings.TrimSpace(raw)
 		if payload == "" {
 			continue
 		}
-
-		// 积分耗尽交给宿主调度，其他错误帧原样透传，可选附加提示。
-		// 先做子串预判：错误帧极少，不该为每一帧多解一次 JSON。
-		if strings.Contains(payload, `"error"`) && isErrorFrame(payload) {
-			if failure := creditStreamError(payload); failure != nil {
-				return stats, failure
+		if errorEvent || strings.Contains(payload, `"error"`) || strings.Contains(payload, `"code"`) || strings.Contains(payload, `"errCode"`) || strings.Contains(payload, `"error_code"`) {
+			if failure := chatFrameFailure(payload, sse, errorEvent, opts.Hint); failure != nil {
+				return failure
 			}
-			stats.Frames++
-			sawAny = true
-			if errEmit := opts.emit([]byte(attachHint(payload, opts.Hint))); errEmit != nil {
-				return stats, errEmit
-			}
+		}
+		if payload == "[DONE]" {
+			o.stats.SawDone = true
+			break
+		}
+		frame, ok := decodeStreamFrame(payload)
+		if !ok {
+			return fmt.Errorf("read upstream stream: invalid JSON frame")
+		}
+		if err := o.accept(&frame, aggregate); err != nil {
+			return err
+		}
+		if aggregate {
 			continue
 		}
+		encoded, err := json.Marshal(&frame)
+		if err != nil {
+			return err
+		}
+		if err := opts.emit(encoded); err != nil {
+			return err
+		}
+		o.stats.Frames++
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("%w: %w", errChatRead, err)
+	}
+	if errorEvent {
+		return &core.Failure{Kind: core.FailureKindServer, Status: http.StatusBadGateway, Msg: "upstream error event"}
+	}
+	return o.finish()
+}
 
-		frame, okFrame := decodeStreamFrame(payload)
-		if !okFrame {
-			// 无法解析的帧原样透传（可能是上游新增的帧类型）。
-			stats.Frames++
-			sawAny = true
-			if errEmit := opts.emit([]byte(payload)); errEmit != nil {
-				return stats, errEmit
+func (o *chatOutcome) accept(frame *streamFrame, aggregate bool) error {
+	for i := range frame.Choices {
+		c := &frame.Choices[i]
+		var reason string
+		_ = json.Unmarshal(c.FinishReason, &reason)
+		switch strings.ToLower(strings.TrimSpace(reason)) {
+		case "abort", "aborted":
+			return &core.Failure{Kind: core.FailureKindServer, Status: http.StatusBadGateway, Code: "abort", Msg: "upstream aborted the response"}
+		case "error", "failed":
+			return &core.Failure{Kind: core.FailureKindServer, Status: http.StatusBadGateway, Msg: "upstream response failed"}
+		}
+		// message 是全量快照：仅补齐此前及同帧 delta 都未携带的字段。
+		if m := c.Message; m != nil {
+			c.Message = nil
+			if c.Delta == nil {
+				c.Delta = &streamDelta{}
 			}
-			continue
-		}
-
-		// tool_call 的 name 只保留在首片。
-		stripToolCallNames(&frame, seenToolName)
-
-		// id 续传：上游偶发在后续帧漏 id，客户端会把它当成新消息。
-		if strings.TrimSpace(frame.ID) != "" {
-			if firstID == "" {
-				firstID = frame.ID
+			d := c.Delta
+			if !o.hasText && chatText(d.Content) == "" {
+				d.Content = m.Content
 			}
-		} else if firstID != "" {
-			frame.ID = firstID
-		} else {
-			frame.ID = defaultStreamFrameID
+			if !o.hasReasoning && chatText(d.ReasoningContent) == "" {
+				d.ReasoningContent = m.ReasoningContent
+			}
+			if len(o.tools) == 0 && len(d.ToolCalls) == 0 {
+				d.ToolCalls = m.ToolCalls
+				for j := range d.ToolCalls {
+					d.ToolCalls[j].Index = j
+				}
+			}
+			if o.function == nil && isEmptyJSONValue(d.FunctionCall) && !isEmptyJSONValue(m.FunctionCall) {
+				d.FunctionCall = m.FunctionCall
+			}
 		}
+	}
+	if frame.ID != "" && o.id == "" {
+		o.id = frame.ID
+	}
+	if frame.ID == "" {
+		frame.ID = core.FirstNonEmpty(o.id, defaultStreamFrameID)
+	}
+	if frame.Created != 0 {
+		o.created = frame.Created
+	}
+	collectFrameStats(frame, &o.stats)
+	stripToolCallNames(frame, o.seenNames)
+	if len(frame.Choices) == 0 || frame.Choices[0].Delta == nil {
+		return nil
+	}
+	d := frame.Choices[0].Delta
+	if s := chatText(d.Content); s != "" {
+		o.hasText = true
+		if aggregate {
+			o.text.WriteString(s)
+		}
+	}
+	if s := chatText(d.ReasoningContent); s != "" {
+		o.hasReasoning = true
+		if aggregate {
+			o.reasoning.WriteString(s)
+		}
+	}
+	if len(d.ToolCalls) > 0 {
+		var calls []any
+		raw, err := json.Marshal(d.ToolCalls)
+		if err != nil {
+			return err
+		}
+		if err = json.Unmarshal(raw, &calls); err != nil {
+			return err
+		}
+		o.tools = mergeToolCalls(o.tools, calls)
+	}
+	if len(d.FunctionCall) > 0 {
+		var fn map[string]any
+		if json.Unmarshal(d.FunctionCall, &fn) == nil && fn != nil {
+			if o.function == nil {
+				o.function = make(map[string]any)
+			}
+			mergeToolCallFields(o.function, map[string]any{"function": fn})
+		}
+	}
+	return nil
+}
 
-		collectFrameStats(&frame, &stats)
+func chatText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return text
+	}
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) != nil {
+		return ""
+	}
+	var buf strings.Builder
+	for _, part := range parts {
+		buf.WriteString(part.Text)
+	}
+	return buf.String()
+}
 
-		encoded, errEncode := json.Marshal(&frame)
-		if errEncode != nil {
-			continue
+func (o *chatOutcome) finish() error {
+	valid := func(call map[string]any) bool {
+		fn, _ := call["function"].(map[string]any)
+		args, _ := fn["arguments"].(string)
+		return core.StringField(fn, "name") != "" && !IsTruncatedArguments(args)
+	}
+	calls := o.tools[:0]
+	for _, item := range o.tools {
+		if c, ok := item.(map[string]any); ok && valid(c) {
+			calls = append(calls, c)
 		}
-		stats.Frames++
-		sawAny = true
-		if errEmit := opts.emit(encoded); errEmit != nil {
-			return stats, errEmit
+	}
+	o.tools = calls
+	if !valid(o.function) {
+		o.function = nil
+	}
+	if !o.hasText && !o.hasReasoning && len(calls) == 0 && o.function == nil {
+		return errEmptyStream
+	}
+	switch o.stats.FinishReason {
+	case "stop", "length", "tool_calls", "function_call":
+		return nil
+	case "":
+		if o.stats.SawDone {
+			o.stats.FinishReason = "stop"
+			return nil
 		}
 	}
-	if errScan := scanner.Err(); errScan != nil {
-		// 扫描错误（含上游断流）：已转发的帧仍然有效，把错误交给调用方判断。
-		return stats, fmt.Errorf("read upstream stream: %w", errScan)
-	}
-	if !sawAny {
-		return stats, errEmptyStream
-	}
-	return stats, nil
+	return fmt.Errorf("read upstream stream: missing completion: %w", io.ErrUnexpectedEOF)
 }
 
 // stripToolCallNames 让每个 tool_call 的 function.name 只出现在首片。
@@ -1270,154 +1400,38 @@ func toFloat64(value any) (float64, bool) {
 	return 0, false
 }
 
-// Aggregate 把上游 SSE 流聚合成一个非流式响应。
-//
-// 上游强制流式，因此非流式客户端必须由我们在网关侧聚合。
+// Aggregate 只在取得完整终态后交付非流式响应。
 func Aggregate(body io.Reader) ([]byte, error) {
-	if body == nil {
-		return nil, errEmptyStream
-	}
-	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-
-	var (
-		id           string
-		model        string
-		created      int64
-		content      strings.Builder
-		reasoning    strings.Builder
-		toolCalls    []any
-		usage        map[string]any
-		finishReason string
-		sawDone      bool
-		validEvents  int
-		gotContent   bool
-	)
-
-	for scanner.Scan() {
-		line := strings.TrimRight(scanner.Text(), "\r")
-		trimmed := strings.TrimSpace(line)
-		if !strings.HasPrefix(trimmed, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-		if payload == "[DONE]" {
-			sawDone = true
-			break
-		}
-		if payload == "" {
-			continue
-		}
-		var frame map[string]any
-		if errUnmarshal := json.Unmarshal([]byte(payload), &frame); errUnmarshal != nil {
-			continue
-		}
-		if isErrorFrame(payload) {
-			if failure := creditStreamError(payload); failure != nil {
-				return nil, failure
-			}
-			return nil, fmt.Errorf("upstream error: %s", core.Truncate(payload, 512))
-		}
-		validEvents++
-
-		if got := core.StringField(frame, "id"); got != "" && id == "" {
-			id = got
-		}
-		if got := core.StringField(frame, "model"); got != "" {
-			model = got
-		}
-		if value, okValue := toFloat64(frame["created"]); okValue {
-			created = int64(value)
-		}
-		if payloadUsage, okUsage := frame["usage"].(map[string]any); okUsage && len(payloadUsage) > 0 {
-			usage = payloadUsage
-		}
-
-		choices, okChoices := frame["choices"].([]any)
-		if !okChoices || len(choices) == 0 {
-			continue
-		}
-		choice, okChoice := choices[0].(map[string]any)
-		if !okChoice {
-			continue
-		}
-		if reason, okReason := choice["finish_reason"].(string); okReason && strings.TrimSpace(reason) != "" {
-			finishReason = reason
-		}
-
-		// 部分上游帧把内容放在 message（而非 delta）里，两种都要处理。
-		// gotContent 闩锁防止同一份内容被 delta 与 message 各算一次。
-		if delta, okDelta := choice["delta"].(map[string]any); okDelta {
-			appendContent(&content, delta["content"])
-			appendContent(&reasoning, delta["reasoning_content"])
-			if calls, okCalls := delta["tool_calls"].([]any); okCalls && len(calls) > 0 {
-				toolCalls = mergeToolCalls(toolCalls, calls)
-				gotContent = true
-			}
-		}
-		if message, okMessage := choice["message"].(map[string]any); okMessage && !gotContent {
-			if text, okText := message["content"].(string); okText && text != "" {
-				content.WriteString(text)
-			}
-			if text, okText := message["reasoning_content"].(string); okText && text != "" {
-				reasoning.WriteString(text)
-			}
-		}
-		if content.Len() > 0 {
-			gotContent = true
-		}
-	}
-	if errScan := scanner.Err(); errScan != nil {
-		return nil, fmt.Errorf("read upstream stream: %w", errScan)
-	}
-	if validEvents == 0 {
-		return nil, errEmptyStream
-	}
-
-	if id == "" {
-		id = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
-	}
-	if created == 0 {
-		created = time.Now().Unix()
-	}
-	message := map[string]any{"role": "assistant", "content": content.String()}
-	if reasoning.Len() > 0 {
-		message["reasoning_content"] = reasoning.String()
-	}
-	if len(toolCalls) > 0 {
-		// 输出被截断或流没正常结束时，工具参数必然不完整，丢弃它们。
-		if finishReason == "length" || !sawDone {
-			toolCalls = DropTruncatedToolCalls(toolCalls)
-		}
-		if len(toolCalls) > 0 {
-			message["tool_calls"] = sortToolCalls(toolCalls)
-		}
-	}
-	if strings.TrimSpace(finishReason) == "" {
-		finishReason = "stop"
-	}
-
-	response := map[string]any{
-		"id":      id,
-		"object":  "chat.completion",
-		"created": created,
-		"model":   model,
-		"choices": []any{map[string]any{
-			"index":         0,
-			"message":       message,
-			"finish_reason": finishReason,
-		}},
-	}
-	if usage != nil {
-		response["usage"] = ensureUsageTotal(usage)
-	}
-	return json.Marshal(response)
+	var o chatOutcome
+	return o.aggregate(body)
 }
 
-func appendContent(builder *strings.Builder, value any) {
-	if text, okText := value.(string); okText && text != "" {
-		builder.WriteString(text)
+func (o *chatOutcome) aggregate(body io.Reader) ([]byte, error) {
+	if err := o.read(body, StreamOptions{}, true); err != nil {
+		return nil, err
 	}
+	if o.id == "" {
+		o.id = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
+	}
+	if o.created == 0 {
+		o.created = time.Now().Unix()
+	}
+	message := map[string]any{"role": "assistant", "content": o.text.String()}
+	if o.hasReasoning {
+		message["reasoning_content"] = o.reasoning.String()
+	}
+	if len(o.tools) > 0 {
+		message["tool_calls"] = sortToolCalls(o.tools)
+	}
+	if o.function != nil {
+		message["function_call"] = o.function["function"]
+	}
+	response := map[string]any{"id": o.id, "object": "chat.completion", "model": o.stats.Model, "created": o.created,
+		"choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": o.stats.FinishReason}}}
+	if o.stats.Usage != nil {
+		response["usage"] = ensureUsageTotal(o.stats.Usage)
+	}
+	return json.Marshal(response)
 }
 
 // mergeToolCalls 按 index 合并工具调用分片。

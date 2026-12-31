@@ -6,9 +6,77 @@ package auth
 // 「不该失效却失效」只是多一次 RPC。所以这里把三条失效条件逐条钉死。
 
 import (
+	"context"
+	"encoding/json"
+	"freetier2api-plugin/cpasdk/pluginabi"
+	"freetier2api-plugin/cpasdk/pluginapi"
+	"freetier2api-plugin/internal/core"
+	"freetier2api-plugin/internal/hostbridge"
 	"testing"
 	"time"
 )
+
+func TestWBIdentityLatePut(t *testing.T) {
+	p := NewPool(core.NewRegistry(), nil)
+	entry := core.HostAuth{AuthIndex: "i", Name: "workbuddycn-u.json"}
+	other := core.HostAuth{AuthIndex: "j", Name: "workbuddycn-o.json"}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	read, release := make(chan struct{}), make(chan struct{})
+	calls := 0
+	hostbridge.Configure(func(_ string, method string, payload any) (json.RawMessage, error) {
+		if method != pluginabi.MethodHostAuthGet {
+			panic("多余请求")
+		}
+		calls++
+		if calls > 3 {
+			panic("未命中其他账号缓存或多余回源")
+		}
+		body := `{"accessToken":"current"}`
+		if calls == 2 {
+			body = `{"accessToken":"late"}`
+			close(read)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return json.Marshal(pluginapi.HostAuthGetResponse{JSON: json.RawMessage(body)})
+	})
+	defer hostbridge.Configure(nil)
+	p.loadAuthJSON(ctx, "", other)
+	done := make(chan struct{})
+	go func() { defer close(done); p.loadAuthJSON(ctx, "", entry) }()
+	select {
+	case <-read:
+	case <-ctx.Done():
+		t.Fatal("旧查询未发出")
+	}
+	invalidator, ok := any(p).(interface{ InvalidateAccount(string) })
+	if ok {
+		invalidator.InvalidateAccount("workbuddycn-u")
+	} else {
+		p.InvalidateCredentialCache()
+	}
+	p.loadAuthJSON(ctx, "", entry)
+	close(release)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("旧查询未退出")
+	}
+	if raw, _, _ := p.loadAuthJSON(ctx, "", entry); string(raw) != `{"accessToken":"current"}` {
+		t.Fatal("相同 mtime 下迟到的旧值覆盖了新缓存")
+	}
+	if !ok {
+		t.Fatal("缺少定向失效")
+	}
+	p.loadAuthJSON(ctx, "", other)
+	if calls != 3 {
+		t.Fatalf("回源次数=%d", calls)
+	}
+}
 
 func newTestCache() (*authJSONCache, *time.Time) {
 	cache := newAuthJSONCache(time.Second)

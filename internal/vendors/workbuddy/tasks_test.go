@@ -3,11 +3,14 @@ package workbuddy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"freetier2api-plugin/cpasdk/pluginabi"
@@ -204,6 +207,127 @@ func TestParseBalanceMatchesUpstreamShape(t *testing.T) {
 	}
 }
 
+func wbCreditPayload(t *testing.T, accounts string) billingResourceResponse {
+	t.Helper()
+	var payload billingResourceResponse
+	if err := json.Unmarshal([]byte(`{"Response":{"Data":{"Accounts":[`+accounts+`]}}}`), &payload); err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}
+
+func TestWBCreditUnitsAndExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now().In(cstZone)
+		t1, t2 := now.Add(time.Hour), now.Add(25*time.Hour)
+		p := wbCreditPayload(t, fmt.Sprintf(`
+		{"PackageName":"奖励","SubProductCode":"gift","CapacityUnit":" Credit ","CapacitySize":100,"CapacityRemain":40,"DeductionEndTime":%d,"ExpiredTime":"1999-01-01 00:00:00"},
+		{"PackageName":"奖励","SubProductCode":"gift","CapacityUnit":"CREDITS","CapacitySize":50,"CapacityRemain":20,"DeductionEndTime":-1,"ExpiredTime":%q},
+		{"PackageName":"补贴","CapacitySize":30,"CapacityRemain":10,"DeductionEndTime":"bad","ExpiredTime":%q},
+		{"PackageName":"周期","CapacityUnit":"  ","CapacitySize":10,"CapacityRemain":5,"CycleEndTime":"1998-01-01 00:00:00"},
+		{"PackageName":"月包","Status":0,"CapacitySize":500,"CapacityRemain":500,"CycleCapacitySize":500,"CycleCapacityRemain":0,"CycleCapacityUsed":500},
+		{"CapacityUnit":"point","CapacitySize":900,"CapacityRemain":899},
+		{"CapacityUnit":"other","CapacitySize":800,"CapacityRemain":799},
+		{"Status":3,"CapacitySize":700,"CapacityRemain":699},
+		{"DeductionEndTime":%d,"CapacityRemain":600,"CapacitySize":600},
+		{"ExpiredTime":"1999-12-31 00:00:00","CapacityRemain":400,"CapacitySize":400}`, t1.UnixMilli(), t2.Format(packageEndLayout), t1.Format(packageEndLayout), now.UnixMilli()))
+		check := func(remain, total, used float64, count int) {
+			t.Helper()
+			balance := parseBalance(p)
+			res := BuildQuotaResponse(testTaskCredential("credits"), balance)
+			if len(balance.Packages) != count || balance.Remain != remain || balance.Total != total || len(res.Summary) != 3 || res.Summary[0].Value != remain || res.Summary[1].Value != total || res.Summary[2].Value != used {
+				t.Errorf("余额与明细不一致：%+v / %+v", balance, res.Summary)
+			}
+		}
+		check(75, 690, 615, 5)
+		<-time.After(time.Hour - time.Millisecond)
+		check(75, 690, 615, 5)
+		<-time.After(time.Millisecond)
+		check(25, 560, 535, 3)
+		<-time.After(24 * time.Hour)
+		check(5, 510, 505, 2)
+	})
+}
+
+func TestWBCreditBuckets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now().In(cstZone)
+		t1, t2 := now.Add(time.Hour), now.Add(2*time.Hour+time.Millisecond)
+		p := wbCreditPayload(t, fmt.Sprintf(`
+		{"PackageName":"活动","SubProductCode":"gift","CapacityRemain":40,"CapacitySize":100,"DeductionEndTime":%d},
+		{"PackageName":"活动","SubProductCode":"gift","CapacityRemain":10,"CapacitySize":30,"ExpiredTime":%q},
+		{"PackageName":"活动","SubProductCode":"gift","CapacityRemain":20,"CapacitySize":50,"DeductionEndTime":%d},
+		{"PackageName":"活动","SubProductCode":"gift","CapacityRemain":5,"CapacitySize":10,"CycleEndTime":%q,"ExpiredTime":"bad"}`, t1.UnixMilli(), t1.Format(packageEndLayout), t2.UnixMilli(), t2.Format(packageEndLayout)))
+		res := BuildQuotaResponse(testTaskCredential("buckets"), parseBalance(p))
+		if len(res.Groups) != 1 || len(res.Groups[0].Buckets) != 3 {
+			t.Fatalf("不同到期批次被合并: %+v", res.Groups)
+		}
+		for i, bucket := range res.Groups[0].Buckets {
+			want := []string{"50 / 130", "20 / 50", "5 / 10"}[i]
+			if bucket.Window != "活动" || !strings.HasPrefix(bucket.Description, want) || bucket.ResetTime != "" {
+				t.Errorf("批次 %d 信息失真：%+v", i, bucket)
+			}
+			if i < 2 && !strings.Contains(bucket.Description, []time.Time{t1, t2}[i].Format("2006-01-02 15:04:05.999")) {
+				t.Errorf("缺少真实时刻 %d: %s", i, bucket.Description)
+			}
+			if i == 2 && strings.Contains(bucket.Description, t2.Format("2006-01-02")) {
+				t.Error("周期日期变成失效时间")
+			}
+		}
+		<-time.After(2 * time.Hour)
+		if b := parseBalance(p); b.Remain != 25 || b.Total != 60 {
+			t.Error("提前按秒剔除毫秒批次")
+		}
+		<-time.After(time.Millisecond)
+		if b := parseBalance(p); b.Remain != 5 || b.Total != 10 {
+			t.Error("未按等于到期时刻剔除")
+		}
+	})
+}
+
+func TestWBCreditUnknownAndEnterprise(t *testing.T) {
+	cred := testTaskCredential("units")
+	for _, unit := range []string{`" point "`, `"tokens"`, `false`, `5`, `null`, `[]`, `{}`} {
+		t.Run(unit, func(t *testing.T) {
+			balance := parseBalance(wbCreditPayload(t, `{"CapacityUnit":`+unit+`,"CapacitySize":80,"CapacityRemain":20}`))
+			res := BuildQuotaResponse(cred, balance)
+			if len(res.Summary) != 0 || len(res.Groups) != 0 || len(balance.Packages) != 0 {
+				t.Error("非积分资源冒充模型额度")
+			}
+		})
+	}
+	empty := BuildQuotaResponse(cred, parseBalance(wbCreditPayload(t, "")))
+	if len(empty.Summary) != 2 || empty.Summary[0].Value != 0 || empty.Summary[1].Value != 0 {
+		t.Error("真实空账号不应改为未知")
+	}
+	t.Run("enterprise", func(t *testing.T) {
+		cred.EnterpriseID = "enterprise"
+		calls := 0
+		installHostHTTP(t, func(_, url string) (int, string) {
+			calls++
+			switch {
+			case calls == 1 && strings.HasSuffix(url, billingMeterPathV2):
+				return 200, `{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CapacityUnit":"point","CapacitySize":99,"CapacityRemain":90}]}}}}`
+			case calls == 2 && strings.HasSuffix(url, enterpriseUsagePathV2):
+				return 200, `{"code":0,"data":{"credit":4.11,"limitNum":2000,"cycleResetTime":"2031-01-01 00:00:00"}}`
+			case calls == 3 && strings.HasSuffix(url, billingMeterPathV2):
+				return 200, `{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CapacityUnit":"credit","CapacitySize":99,"CapacityRemain":90}]}}}}`
+			default:
+				panic("额外查询")
+			}
+		})
+		c := NewClient(newRuntime(core.Env{}), Options{Context: t.Context()})
+		b, err := c.FetchBalance(cred)
+		if err != nil || !b.Enterprise || b.Remain != 1995.89 || b.Total != 2000 || len(b.Packages) != 1 || b.Packages[0].ExpireAt != 0 || b.Packages[0].ResetAt == 0 || calls != 2 {
+			t.Fatalf("企业回退失真 %+v %v", b, err)
+		}
+		b, err = c.FetchBalance(cred)
+		if err != nil || b.Enterprise || b.Remain != 90 || b.Total != 99 || calls != 3 {
+			t.Fatal("有个人积分时不应重复累加企业额度")
+		}
+	})
+}
+
 // TestPackageRemainUsedCycleWins 验证 Cycle 期套餐的取数规则。
 func TestPackageRemainUsedCycleWins(t *testing.T) {
 	// CycleUsed 大于 size-remain 时，应以 CycleUsed 为准反推 remain。
@@ -312,6 +436,64 @@ func TestRunGrowthTaskReportsClaimedReward(t *testing.T) {
 	}
 	if !strings.Contains(message, "已领奖") {
 		t.Fatalf("message = %q, want 已领奖", message)
+	}
+}
+
+func TestWBQuotaWireClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		rpc    error
+		want   string
+	}{
+		{"bridge401", 0, "", errors.New("host_call_failed: Unauthorized"), "expired"},
+		{"bridge403", 0, "", errors.New("host_call_failed: Forbidden"), "other"},
+		{"plain", 0, "", errors.New("Unauthorized"), "other"},
+		{"canceled", 0, "", fmt.Errorf("host_call_failed: Unauthorized: %w", context.Canceled), "other"},
+		{"deadline", 0, "", fmt.Errorf("host_call_failed: Unauthorized: %w", context.DeadlineExceeded), "other"},
+		{"server", 503, `{}`, nil, "other"}, {"read", 0, "", io.EOF, "other"},
+		{"number", 200, `{"code":14018}`, nil, "credit"}, {"string", 200, `{"code":"14018"}`, nil, "credit"},
+		{"error", 200, `{"error":{"code":"14018"}}`, nil, "credit"},
+		{"nested", 200, `{"code":0,"requestId":"x14018","data":{"code":14018}}`, nil, "ok"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paths := []string{billingMeterPath, billingMeterPathV2, enterpriseUsagePath, enterpriseUsagePathV2, dailyCheckinPathV2, billingMeterPathV2 + "-other"}
+			calls := 0
+			hostbridge.Configure(func(_ string, method string, _ any) (json.RawMessage, error) {
+				calls++
+				if method != pluginabi.MethodHostHTTPDo || calls > len(paths) {
+					panic("多余请求")
+				}
+				if tc.rpc != nil {
+					return nil, tc.rpc
+				}
+				return json.Marshal(map[string]any{"StatusCode": tc.status, "Body": []byte(tc.body)})
+			})
+			defer hostbridge.Configure(nil)
+			c := NewClient(newRuntime(core.Env{}), Options{Context: t.Context()})
+			for i, path := range paths {
+				req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://example.invalid"+path, nil)
+				_, err := c.doJSON(req)
+				var failure *core.Failure
+				credit := errors.As(err, &failure) && failure.Kind == core.FailureKindHardCredit
+				if i >= 4 {
+					if credit || core.IsAuthExpired(err) {
+						t.Errorf("误改非额度路径 %s", path)
+					}
+					continue
+				}
+				if (err == nil) != (tc.want == "ok") || core.IsAuthExpired(err) != (tc.want == "expired") || credit != (tc.want == "credit") || core.IsTransientFailure(err) {
+					t.Errorf("%s 未按 %s 分类：%v", path, tc.want, err)
+				}
+				if credit && (failure.HTTPStatus() != 402 || failure.Code != "14018" || !core.IsDefinitiveFailure(err)) {
+					t.Error("业务码未被识别为确定耗尽")
+				}
+			}
+			if calls != len(paths) {
+				t.Fatal("未全部经真实桥调用")
+			}
+		})
 	}
 }
 

@@ -329,7 +329,12 @@ func (c *Client) RefreshToken(cred *Credential) error {
 	} else if errUnmarshal == nil && envelope.Code != 0 {
 		return enrichClassifyError(resp.StatusCode, string(body), resp.Header)
 	} else if errDirect := json.Unmarshal(body, &token); errDirect != nil || strings.TrimSpace(token.AccessToken) == "" {
-		return &core.Failure{Kind: core.FailureKindSessionDead, Status: http.StatusUnauthorized, Msg: "refresh failed: no accessToken in response — re-login required"}
+		cause := &core.Failure{Kind: core.FailureKindSessionDead, Status: http.StatusUnauthorized, Msg: "refresh failed: no accessToken in response — re-login required"}
+		evidence := diagnoseWB(&core.Failure{Status: resp.StatusCode, Msg: string(body)})
+		if evidence.Reason != "revoked" {
+			evidence.Reason = "invalid_response"
+		}
+		return &invalidRefresh{cause: cause, evidence: evidence}
 	}
 
 	// 快照校验：并发刷新已经写过就放弃本次写回，避免用旧响应覆盖新值。

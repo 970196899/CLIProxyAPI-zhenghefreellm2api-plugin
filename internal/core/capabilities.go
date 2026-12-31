@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
 )
@@ -154,6 +155,23 @@ type Refresher interface {
 // QuotaProvider 由上游提供额度查询的供应商实现。
 type QuotaProvider interface {
 	Quota(ctx context.Context, cred *Credential) (*pluginapi.QuotaFetchResponse, error)
+}
+
+// QuotaSnapshotProvider 只抓取一次，在插件内按展示时刻重算额度，不扩展宿主契约。
+type QuotaSnapshotProvider interface {
+	QuotaSnapshot(context.Context, *Credential) (QuotaSnapshot, error)
+}
+
+type QuotaSnapshot interface {
+	At(time.Time) (*pluginapi.QuotaFetchResponse, []CreditExpiry, bool)
+}
+
+// CreditExpiry 同一失效时刻一条。Day 和 At 为空表示无法判断日期。
+type CreditExpiry struct {
+	Day      string  `json:"day,omitempty"`
+	At       string  `json:"at,omitempty"`
+	Remain   float64 `json:"remain"`
+	DayTotal float64 `json:"day_total"`
 }
 
 // CheckinProvider 由提供签到的供应商实现。

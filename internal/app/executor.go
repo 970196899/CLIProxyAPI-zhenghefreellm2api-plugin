@@ -434,6 +434,24 @@ func formatSSEChunk(payload []byte) []byte {
 // 这里不重复发——同一条流发两次关闭会让客户端收到重复的结束事件。
 func (s *hostStreamSink) Close(errMsg string) error { return nil }
 
+// 仅实际业务调用取同链最新快照；续期和账号池解析必须保留请求的原始代次。
+func (a *App) currentForUse(ctx context.Context, c *core.Credential) (*core.Credential, error) {
+	r := a.renewals(c)
+	if r == nil || c.FileIDValue() == "" {
+		return c, nil
+	}
+	var latest *core.Credential
+	err := r.WithWrite(ctx, c.FileIDValue(), func() error {
+		current, ok := r.Current(c)
+		if !ok {
+			return core.NewPluginError("credential_missing", core.ErrRenewalStale.Error(), http.StatusUnauthorized)
+		}
+		latest = current.Credential
+		return nil
+	})
+	return latest, err
+}
+
 // prepareExecution 完成同步校验：请求解码、凭证解析、模型与域解析。
 func (a *App) prepareExecution(request []byte) (preparedExecution, error) {
 	var prepared preparedExecution
@@ -461,7 +479,10 @@ func (a *App) prepareExecution(request []byte) (preparedExecution, error) {
 		return prepared, errResolve
 	}
 	prepared.vendor = vendor
-	prepared.credential = credential
+	prepared.credential, errResolve = a.currentForUse(ctx, credential)
+	if errResolve != nil {
+		return prepared, errResolve
+	}
 
 	// 模型带的供应商前缀优先；无前缀时就用裸名（宿主按 EqualFold 合并同名模型）。
 	_, bareModel := a.registry.SplitModelID(prepared.rpc.Model)
@@ -661,7 +682,6 @@ func (a *App) handleQuotaFetch(request []byte) ([]byte, error) {
 	if errResolve != nil {
 		return nil, errResolve
 	}
-
 	provider, okQuota := core.As[core.QuotaProvider](vendor)
 	if !okQuota {
 		return nil, core.QuotaUnsupported(vendor)
@@ -671,9 +691,19 @@ func (a *App) handleQuotaFetch(request []byte) ([]byte, error) {
 	// 此前这里直接单发一次 provider.Quota()，于是 MiniMax（access token 只有
 	// 1 小时有效期）在宿主面板上会周期性挂 401，而同一时刻控制台刷新却是好的——
 	// 同一批上游、同一批凭证，两条路径的重试策略不该分裂。
-	response, errQuota := queryVendorQuota(ctx, credential, provider, func() *core.Credential {
-		return a.refreshedQuotaCredential(ctx, "", authID, vendor)
-	})
+	var response *pluginapi.QuotaFetchResponse
+	var errQuota error
+	if _, ok := core.As[core.RenewalProvider](vendor); ok {
+		response, _, errQuota = a.tasks.QueryRenewingQuota(ctx, vendor, credential, func() (auth.Account, error) {
+			return a.pool.MatchAccount(ctx, "", authID, vendor.ID(), credential)
+		}, func(current *core.Credential) (*pluginapi.QuotaFetchResponse, error) {
+			return provider.Quota(ctx, current)
+		})
+	} else {
+		response, errQuota = queryVendorQuota(ctx, credential, provider, func() *core.Credential {
+			return a.refreshedQuotaCredential(ctx, "", authID, vendor)
+		})
+	}
 	if errQuota != nil {
 		// 宿主契约里没有「这是上次的读数」这种表达（QuotaFetchResponse 不带
 		// stale 字段），所以这里不能拿旧值充新值——那会让宿主面板把过期的

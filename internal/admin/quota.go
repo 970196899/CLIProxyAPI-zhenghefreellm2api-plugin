@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,13 +15,18 @@ import (
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 	"freetier2api-plugin/internal/state"
+	"freetier2api-plugin/internal/tasks"
 )
+
+type quotaAttempt = tasks.QuotaAttempt
 
 // quotaJob 是额度查询里的一个账号任务。
 type quotaJob struct {
 	entry      core.HostAuth
 	vendor     core.Vendor
 	credential *core.Credential
+	rawJSON    []byte
+	filePath   string
 }
 
 // identity 返回该任务的账号身份字段（结果与缓存共用）。
@@ -72,7 +78,174 @@ type quotaResult struct {
 	// StaleReason 是本次刷新失败的原因（Stale 为 true 时才有）。
 	StaleReason string `json:"stale_reason,omitempty"`
 	// FetchedAt 是这份读数的实际获取时间（RFC3339）。
-	FetchedAt string `json:"fetched_at,omitempty"`
+	FetchedAt       string              `json:"fetched_at,omitempty"`
+	CreditAvailable *bool               `json:"credit_available,omitempty"`
+	Expiries        []core.CreditExpiry `json:"expiries,omitempty"`
+	snapshot        core.QuotaSnapshot
+}
+
+// 只有提供积分投影的供应商覆盖整数展示字段；nil 沿用原来的 JSON。
+func (q quotaResult) MarshalJSON() ([]byte, error) {
+	type plain quotaResult
+	if q.CreditAvailable == nil {
+		return json.Marshal(plain(q))
+	}
+	wire := struct {
+		plain
+		Remain *float64 `json:"remain,omitempty"`
+		Total  *float64 `json:"total,omitempty"`
+	}{plain: plain(q)}
+	if *q.CreditAvailable {
+		for i := range q.Metrics {
+			switch q.Metrics[i].Key {
+			case "credit_remain":
+				wire.Remain = &q.Metrics[i].Value
+			case "credit_total":
+				wire.Total = &q.Metrics[i].Value
+			}
+		}
+	}
+	return json.Marshal(wire)
+}
+
+func (q *quotaResult) project(now time.Time) {
+	if q.snapshot == nil {
+		return
+	}
+	response, expiries, available := q.snapshot.At(now)
+	q.CreditAvailable = &available
+	if !available {
+		q.OK, q.FetchedAt, q.Message = false, "", "未提供模型积分"
+		return
+	}
+	q.Metrics, q.Expiries = response.Summary, expiries
+	q.Summary = accountpkg.Summary(response)
+	totals := accountpkg.Totals(response)
+	q.Remain, q.Total, q.HasTotal = totals.Remaining, totals.Total, totals.HasTotal
+}
+
+// 原始成功结果和本次失败原因分别保存。version 只在成功时推进，不用秒级时间判等。
+type quotaReading struct {
+	binding, version uint64
+	staleReason      string
+}
+
+func (s *Service) quotaVersion(q quotaResult) uint64 {
+	key := quotaCacheKey(q.VendorID, q.UID, q.AuthID)
+	s.quotaMu.RLock()
+	defer s.quotaMu.RUnlock()
+	return s.quotaReadings[key].version
+}
+
+func (s *Service) visibleQuota(v core.Vendor, c *core.Credential, authID string, now time.Time) *quotaResult {
+	provider, ok := core.As[core.RenewalProvider](v)
+	if !ok {
+		return s.getCachedQuota(v.ID(), c.FileIDValue(), authID)
+	}
+	current, valid := provider.Renewals().Current(c)
+	if !valid {
+		return nil
+	}
+	key := quotaCacheKey(v.ID(), c.FileIDValue(), authID)
+	s.quotaMu.RLock()
+	q, exists := s.quotaCache[key]
+	reading := s.quotaReadings[key]
+	s.quotaMu.RUnlock()
+	if !exists || current.Ticket.Binding != reading.binding {
+		return nil
+	}
+	q.project(now)
+	if q.OK && reading.staleReason != "" {
+		q.Stale, q.StaleReason = true, reading.staleReason
+	}
+	return &q
+}
+
+// 仅返回安全分类，不把上游响应体放进缓存或非实时提示。
+func quotaFailureReason(err error) string {
+	var failure *core.Failure
+	if errors.As(err, &failure) && failure.Kind == core.FailureKindHardCredit && failure.Code == "14018" {
+		return "upstream hard_credit [402/14018]: 积分已耗尽"
+	}
+	if core.IsAuthExpired(err) {
+		return "额度查询授权失败 [401]"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "额度查询超时"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "额度查询已取消"
+	}
+	var pe *core.PluginError
+	if errors.As(core.ToPluginError(err), &pe) {
+		switch pe.HTTPStatus {
+		case 403:
+			return "额度查询被拒绝 [403 Forbidden]"
+		case 402:
+			return "积分已耗尽 [402]"
+		case 429:
+			return "上游限流 [429]"
+		}
+	}
+	return "额度查询失败"
+}
+
+func (s *Service) publishQuota(ctx context.Context, job quotaJob, attempt quotaAttempt, version uint64, q quotaResult, err error) {
+	provider, ok := core.As[core.RenewalProvider](job.vendor)
+	if !ok || attempt.Request.Binding == 0 {
+		return
+	}
+	key := quotaCacheKey(q.VendorID, q.UID, q.AuthID)
+	if key == "" {
+		return
+	}
+	ticket := attempt.Request
+	// 失效不是回填。只允许本次同一访问令牌的续期票据清除旧成功读数。
+	if core.IsAuthExpired(err) && attempt.SameAccess.Binding == ticket.Binding {
+		ticket = attempt.SameAccess
+	}
+	r := provider.Renewals()
+	_ = r.Deliver(ctx, q.UID, ticket, func(latest core.RenewalResult) error {
+		if latest.Ticket != ticket {
+			return nil
+		}
+		if _, valid := r.Current(job.credential); !valid {
+			return nil
+		}
+		s.quotaMu.Lock()
+		defer s.quotaMu.Unlock()
+		reading := s.quotaReadings[key]
+		if reading.version != version {
+			return nil
+		}
+		if reading.binding != ticket.Binding {
+			reading = quotaReading{binding: ticket.Binding}
+		}
+		if s.quotaReadings == nil {
+			s.quotaReadings = make(map[string]quotaReading)
+		}
+		if s.quotaCache == nil {
+			s.quotaCache = make(map[string]quotaResult)
+		}
+		if err != nil {
+			reason := quotaFailureReason(err)
+			if previous := s.quotaCache[key]; previous.OK && reading.version != 0 && !core.IsDefinitiveFailure(err) {
+				reading.staleReason = reason
+				s.quotaReadings[key] = reading
+				return nil
+			}
+			q = job.identity()
+			available := false
+			q.CreditAvailable, q.Message = &available, reason
+		}
+		if q.OK {
+			s.quotaSequence++
+			reading.version = s.quotaSequence
+		}
+		reading.staleReason = ""
+		s.quotaCache[key], s.quotaReadings[key] = q, reading
+		return nil
+	})
 }
 
 // claimNote 给「有领取状态但没有额度明细」的账号补一句说明。
@@ -145,7 +318,7 @@ func (s *Service) handleQuotasRequest(req pluginapi.ManagementRequest) pluginapi
 	// 已有一轮在跑时不重复打上游：等它结束，再回读缓存。
 	jobs := make([]quotaJob, 0, len(loaded))
 	for _, account := range loaded {
-		job := quotaJob{entry: account.Entry, vendor: account.Vendor, credential: account.Credential}
+		job := quotaJob{entry: account.Entry, vendor: account.Vendor, credential: account.Credential, rawJSON: account.RawJSON, filePath: account.FilePath}
 		// 不支持额度查询的供应商（如 Cline）不进查询轮次、不写缓存，
 		// 也不进 /quotas 结果——页面据 /status 的 supports_quota=false 直接显示
 		// 「-- / --」，不需要一条注定失败的结果。
@@ -170,7 +343,7 @@ func (s *Service) handleQuotasRequest(req pluginapi.ManagementRequest) pluginapi
 
 	for _, job := range jobs {
 		identity := job.identity()
-		if cached := s.getCachedQuota(identity.VendorID, identity.UID, identity.AuthID); cached != nil {
+		if cached := s.visibleQuota(job.vendor, job.credential, identity.AuthID, time.Now()); cached != nil {
 			results = append(results, *cached)
 			continue
 		}
@@ -216,22 +389,27 @@ func (s *Service) runQuotaBatch(done chan struct{}, jobs []quotaJob) {
 
 	outcomes := accountpkg.RunBatch(jobs, batchConcurrency, func(current quotaJob) (outcome quotaBatchOutcome) {
 		outcome.result = current.identity()
-		// **成功与失败都要缓存**：缓存是账号表唯一的数据源。只缓存成功结果会让
-		// 失败账号在下次 /status 时退回「没有结果」，页面于是永远停在「查询中…」——
-		// 而「上游没有额度接口」这类结论早已确定，不存在还会变。
-		defer func() {
-			result := outcome.result
-			// 失败时保留的上次读数不写回缓存：缓存要保持「最后一次成功」，
-			// 否则 Stale 标记会一直粘着，下次成功前页面永远显示非实时。
-			if result.Stale {
-				return
-			}
-			s.cacheQuotaResult(result)
-		}()
 		// 每个账号独立预算：批次 ctx 只负责整体收口，真正的超时归单个账号。
 		accountCtx, cancelAccount := context.WithTimeout(ctx, quotaAccountTimeout)
-		quota, errQuota := s.queryQuota(accountCtx, current)
+		quota, observation, errQuota := s.queryQuota(accountCtx, current)
 		cancelAccount()
+		if _, ok := core.As[core.QuotaSnapshotProvider](current.vendor); ok {
+			if errQuota == nil {
+				outcome.result.snapshot = observation.snapshot
+				outcome.result.OK = true
+				outcome.result.FetchedAt = time.Now().Format(time.RFC3339)
+				if !observation.available {
+					outcome.result.project(time.Now())
+				}
+			}
+			s.publishQuota(ctx, current, observation.attempt, observation.version, outcome.result, errQuota)
+			return outcome
+		}
+		defer func() {
+			if !outcome.result.Stale {
+				s.cacheQuotaResult(outcome.result)
+			}
+		}()
 		if errQuota != nil {
 			identity := current.identity()
 			if kept, okKept := keepLastQuota(s.getCachedQuota(identity.VendorID, identity.UID, identity.AuthID), errQuota); okKept {
@@ -350,23 +528,46 @@ func keepLastQuota(previous *quotaResult, errQuota error) (quotaResult, bool) {
 	return kept, true
 }
 
+type quotaObservation struct {
+	attempt   quotaAttempt
+	version   uint64
+	snapshot  core.QuotaSnapshot
+	available bool
+}
+
 // queryQuota 查询单个账号的额度（含一次过期凭证的保活重试）。
 //
 // 只负责取数；缓存、领取状态落盘由 runQuotaBatch 统一负责。
-func (s *Service) queryQuota(ctx context.Context, job quotaJob) (*pluginapi.QuotaFetchResponse, error) {
+func (s *Service) queryQuota(ctx context.Context, job quotaJob) (*pluginapi.QuotaFetchResponse, quotaObservation, error) {
+	var observed quotaObservation
 	quotaProvider, okQuota := core.As[core.QuotaProvider](job.vendor)
 	if !okQuota {
-		return nil, core.QuotaUnsupported(job.vendor)
+		return nil, observed, core.QuotaUnsupported(job.vendor)
 	}
-	return core.QueryWithRetry(ctx,
-		func(credential *core.Credential) (*pluginapi.QuotaFetchResponse, error) {
-			return quotaProvider.Quota(ctx, credential)
-		},
-		job.credential,
-		func() *core.Credential {
-			return s.refreshedCredential(ctx, "", job.entry, job.vendor)
-		},
-	)
+	query := func(credential *core.Credential) (*pluginapi.QuotaFetchResponse, error) {
+		if provider, ok := core.As[core.QuotaSnapshotProvider](job.vendor); ok {
+			observed.version = s.quotaVersion(job.identity())
+			snapshot, err := provider.QuotaSnapshot(ctx, credential)
+			if err != nil {
+				return nil, err
+			}
+			response, _, available := snapshot.At(time.Now())
+			observed.snapshot, observed.available = snapshot, available
+			return response, nil
+		}
+		return quotaProvider.Quota(ctx, credential)
+	}
+	if _, ok := core.As[core.RenewalProvider](job.vendor); ok {
+		response, attempt, err := s.tasks.QueryRenewingQuota(ctx, job.vendor, job.credential, func() (accountpkg.Account, error) {
+			return accountpkg.Account{Entry: job.entry, Vendor: job.vendor, Credential: job.credential, RawJSON: job.rawJSON, FilePath: job.filePath}, nil
+		}, query)
+		observed.attempt = attempt
+		return response, observed, err
+	}
+	response, err := core.QueryWithRetry(ctx, query, job.credential, func() *core.Credential {
+		return s.refreshedCredential(ctx, "", job.entry, job.vendor)
+	})
+	return response, observed, err
 }
 
 // refreshedCredential 在额度查询遇到 401 时保活刷新一次凭证。

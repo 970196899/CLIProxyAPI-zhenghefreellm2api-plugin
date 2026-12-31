@@ -7,6 +7,106 @@ import (
 	"freetier2api-plugin/internal/core"
 )
 
+func TestWBRefreshStorageShapes(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields   string
+		nested, mirror bool
+	}{
+		{"flat", `"accessToken":"a","refreshToken":"r"`, false, true},
+		{"nested", `"auth":{"accessToken":"a","refreshToken":"r","custom":9007199254740993}`, true, false},
+		{"both", `"auth":{"accessToken":"a","refreshToken":"r","custom":9007199254740993},"accessToken":"a","refreshToken":"r","expiresAt":9,"domain":"old.cn"`, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{` + tc.fields + `,"uid":"u","disabled":true,"device_token":"d","num":9007199254740993}`)
+			n, err := ParseCredential(raw, RegionCN)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n.ApplyTokenRefresh("b", "s", "new.cn", 123)
+			merged, err := MergeStorageJSON(raw, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkWBRefreshStorage(t, merged, tc.nested, tc.mirror, "s", 123)
+		})
+	}
+	for _, bad := range []string{`{`, `[]`, `{"auth":"malformed"}`, `null`} {
+		t.Run("invalid", func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("损坏原件应返回错误而非崩溃: %v", r)
+				}
+			}()
+			if _, err := MergeStorageJSON([]byte(bad), &Credential{AccessToken: "b"}); err == nil {
+				t.Errorf("不应整体替换损坏原件 %s", bad)
+			}
+		})
+	}
+}
+
+func TestWBRefreshOnlyStorage(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields, response, want string
+		nested                       bool
+	}{
+		{"flat", `"refreshToken":"r"`, `{"accessToken":"b","refreshToken":"","expiresIn":60,"domain":"new.cn"}`, "r", false},
+		{"nested", `"auth":{"refreshToken":"r","custom":9007199254740993}`, `{"accessToken":"b","refreshToken":"s","expiresIn":60,"domain":"new.cn"}`, "s", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newInstance(core.Env{}, RegionCN).(*adapter)
+			raw := []byte(`{` + tc.fields + `,"uid":"u","device_token":"d","disabled":true,"num":9007199254740993}`)
+			before, err := v.Parse(raw, "workbuddycn-u.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			installHostHTTP(t, func(_, _ string) (int, string) {
+				calls++
+				if calls > 1 {
+					t.Fatal("重复换取")
+				}
+				return 200, tc.response
+			})
+			after, changed, err := v.Refresh(t.Context(), before)
+			if err != nil || !changed || calls != 1 || after == nil {
+				t.Fatalf("续期失败: %v", err)
+			}
+			if after.AuthMode != "oauth" || after.Token != "b" || after.RefreshToken != tc.want || after.ExpiresAt <= 0 {
+				t.Error("未从设备占位切换到实际访问凭证")
+			}
+			merged, err := v.MergeStorageJSON(raw, after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkWBRefreshStorage(t, merged, tc.nested, !tc.nested, tc.want, after.ExpiresAt)
+		})
+	}
+}
+
+func checkWBRefreshStorage(t *testing.T, raw []byte, nested, mirror bool, refresh string, expiry int64) {
+	t.Helper()
+	var root, auth map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
+		t.Fatal(err)
+	}
+	if (root["auth"] != nil) != nested || (root["accessToken"] != nil) != mirror {
+		t.Error("原始凭证形态发生变化")
+	}
+	if string(root["num"]) != "9007199254740993" || string(root["disabled"]) != "true" || string(root["uid"]) != `"u"` || string(root["device_token"]) != `"d"` {
+		t.Error("顶层字段失真")
+	}
+	if nested && (json.Unmarshal(root["auth"], &auth) != nil || string(auth["custom"]) != "9007199254740993") {
+		t.Error("嵌套字段失真")
+	}
+	if mirror && nested && (string(root["accessToken"]) != `"b"` || string(root["refreshToken"]) != `"s"` || string(root["domain"]) != `"new.cn"` || string(root["expiresAt"]) != "123") {
+		t.Error("顶层仍残留旧值")
+	}
+	n, err := ParseCredential(raw, RegionCN)
+	if err != nil || !n.UnchangedSince("b", refresh) || n.Domain != "new.cn" || n.ExpiresAt != expiry || n.UID != "u" {
+		t.Fatalf("重解析不一致: %v", err)
+	}
+}
+
 // TestParseCredentialBothShapes 验证凭证的两种形态都能解析。
 func TestParseCredentialBothShapes(t *testing.T) {
 	nested := `{"auth":{"accessToken":"at","refreshToken":"rt","domain":"www.codebuddy.cn"},
